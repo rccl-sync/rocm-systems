@@ -1,0 +1,1 @@
+- AllReduce no longer crashes when called with a NULL communicator. The call read the communicator's architecture before any argument check, which caused a segmentation fault. It now returns ncclInvalidArgument before recording, selecting an algorithm or enqueuing work. Calls with a valid communicator are unchanged, and other collectives are not covered by this fix.

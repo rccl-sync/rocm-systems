@@ -2202,6 +2202,36 @@ TEST_F(CollectivesMicrotest, AlltoAllvMeta_PackLaysOutCountsThenDisplacements) {
   EXPECT_EQ((std::vector<size_t>{1, 2, 3, 4, 5, 6, 7, 8}), sizes);
 }
 
+TEST_F(CollectivesMicrotest, AllReduce_NullComm_ReturnsInvalidArgument) {
+  const void* s = send_.data();
+  void* r = recv_.data();
+  ncclComm* comm = nullptr;
+  // Call in a child first: before the fix the NULL dereference kills the process instead of failing an assertion.
+  int status = -1;
+  auto keepStatus = [&status](int st) {
+    status = st;
+    return true;
+  };
+  EXPECT_EXIT(std::_Exit(ncclAllReduce_impl(s, r, kCount, ncclFloat32, ncclProd, comm, stream_)), keepStatus, "");
+  ASSERT_NE(-1, status);
+  const bool exitedInvalid = ::testing::ExitedWithCode(ncclInvalidArgument)(status);
+  EXPECT_EQ(true, exitedInvalid);
+  if (exitedInvalid) {
+    EXPECT_EQ(ncclInvalidArgument, ncclAllReduce_impl(s, r, kCount, ncclFloat32, ncclProd, comm, stream_));
+    EXPECT_TRUE(fake.trace.empty());  // rejected before record, select or enqueue
+  }
+}
+
+TEST_F(CollectivesMicrotest, AllReduce_ValidComm_Succeeds) {
+  const void* s = send_.data();
+  void* r = recv_.data();
+  ncclComm* comm = comm_.get();
+  EXPECT_EQ(ncclSuccess, ncclAllReduce_impl(s, r, kCount, ncclFloat32, ncclProd, comm, stream_));
+  EXPECT_EQ((std::vector<std::string>{"record", "select", "enqueue AllReduce"}), fake.trace);
+  ASSERT_EQ(1u, fake.enqueued.size());
+  EXPECT_EQ(comm, Info().comm);
+}
+
 // Each send size from src to dst must equal dst's recv size from src.
 TEST_F(CollectivesMicrotest, AlltoAllvMeta_ValidateMatchesSendsAgainstReceives) {
   constexpr int n = 3;
