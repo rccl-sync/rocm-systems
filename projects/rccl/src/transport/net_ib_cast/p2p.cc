@@ -910,8 +910,13 @@ static inline ncclResult_t IbCastRequestRetrieveFromCompletion(struct ncclIbNetC
 }
 
 static inline bool IbCastRequestIsComplete(struct ncclIbRequest* request) {
-  bool complete =
-    (request->events[0] == 0 && request->events[1] == 0 && request->events[2] == 0 && request->events[3] == 0);
+  bool complete = true;
+  for (int i = 0; i < NCCL_IB_MAX_DEVS_PER_NIC; i++) {
+    if (request->events[i] != 0) {
+      complete = false;
+      break;
+    }
+  }
   if (!complete && request->base->resiliency) {
     NCCLCHECK(IbCastResiliencyRequestIsComplete(request, &complete));
   }

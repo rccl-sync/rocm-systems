@@ -293,6 +293,56 @@ TEST_F(NetIbCastP2pRequestMicrotest, CtsQpSelection_FollowsTheOffloadMode) {
   for (int i = 0; i < 4; i++) EXPECT_TRUE(IbCastRecvCommIsCtsQp(recv_.get(), i)) << i;
 }
 
+// A receive in reqs[0] with no device CQ attached: IbCastTest polls nothing, so only the event counters decide done.
+ncclIbRequest& PendingRecv(ncclIbNetCommBase& base) {
+  ncclIbRequest& req = base.reqs[0];
+  req.base = &base;
+  req.type = NCCL_NET_IB_REQ_RECV;
+  req.nreqs = 1;
+  return req;
+}
+
+TEST_F(NetIbCastP2pRequestMicrotest, IsComplete_EventsPendingOnUpperDevices_IsNotDone) {
+  WireRecv();
+  ncclIbRequest& upperReq = PendingRecv(recv_->base);
+  for (int d = 4; d < NCCL_IB_MAX_DEVS_PER_NIC; d++) upperReq.events[d] = 1;
+  int upperDone = -1;
+  ASSERT_EQ(ncclSuccess, Test(&upperReq, &upperDone, nullptr));
+  EXPECT_EQ(0, upperDone);
+  EXPECT_EQ(NCCL_NET_IB_REQ_RECV, upperReq.type);
+  EXPECT_EQ(1, upperReq.events[4]);
+}
+
+TEST_F(NetIbCastP2pRequestMicrotest, IsComplete_EventPendingOnLastDevice_IsNotDone) {
+  WireRecv();
+  ncclIbRequest& lastReq = PendingRecv(recv_->base);
+  lastReq.events[NCCL_IB_MAX_DEVS_PER_NIC - 1] = 1;
+  int lastDone = -1;
+  ASSERT_EQ(ncclSuccess, Test(&lastReq, &lastDone, nullptr));
+  EXPECT_EQ(0, lastDone);
+  EXPECT_EQ(NCCL_NET_IB_REQ_RECV, lastReq.type);
+  EXPECT_EQ(1, lastReq.events[NCCL_IB_MAX_DEVS_PER_NIC - 1]);
+}
+
+TEST_F(NetIbCastP2pRequestMicrotest, IsComplete_AllDeviceEventsZero_IsDone) {
+  WireRecv();
+  ncclIbRequest& zeroReq = PendingRecv(recv_->base);
+  int zeroDone = -1;
+  ASSERT_EQ(ncclSuccess, Test(&zeroReq, &zeroDone, nullptr));
+  EXPECT_EQ(1, zeroDone);
+  EXPECT_EQ(NCCL_NET_IB_REQ_UNUSED, zeroReq.type);
+}
+
+TEST_F(NetIbCastP2pRequestMicrotest, IsComplete_EventsPendingOnLowerDevices_IsNotDone) {
+  WireRecv();
+  ncclIbRequest& lowerReq = PendingRecv(recv_->base);
+  lowerReq.events[3] = 1;
+  int lowerDone = -1;
+  ASSERT_EQ(ncclSuccess, Test(&lowerReq, &lowerDone, nullptr));
+  EXPECT_EQ(0, lowerDone);
+  EXPECT_EQ(NCCL_NET_IB_REQ_RECV, lowerReq.type);
+}
+
 TEST_F(NetIbCastP2pRequestMicrotest, Params_KeepTheirDocumentedDefaults) {
   EXPECT_EQ(ncclParamIbCastArThreshold(), -2);
   EXPECT_EQ(ncclParamIbCastReceiverSideMatchingScheme(), -2);
