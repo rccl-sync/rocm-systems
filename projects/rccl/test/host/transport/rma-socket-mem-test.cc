@@ -398,4 +398,28 @@ TEST_F(RmaSocketMemMicrotest, RegMrSymDmaBuf_AlwaysReportsUnsupported) {
             ncclInvalidUsage);
 }
 
+
+TEST_F(RmaSocketMemMicrotest, Boundary_WideOffset) {
+  static_assert(sizeof(size_t) >= sizeof(uint64_t), "wide logical sizes require a 64-bit size_t");
+  const uint64_t wideBase = static_cast<uint64_t>(UINT32_MAX) + 1;
+  const size_t objectSize = static_cast<size_t>(wideBase + 16);
+
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(objectSize, wideBase + 4, 12, "object"), ncclSuccess);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(objectSize, wideBase, 16, "object"), ncclSuccess);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(objectSize, objectSize, 0, "object"), ncclSuccess);
+
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(objectSize, wideBase + 4, 13, "object"), ncclInvalidArgument);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(objectSize, wideBase + 17, 0, "object"), ncclInvalidArgument);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(16, wideBase + 4, 12, "object"), ncclInvalidArgument);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(16, wideBase, 0, "object"), ncclInvalidArgument);
+}
+
+TEST_F(RmaSocketMemMicrotest, Boundary_SmallObjectOneByteOverrunIsRejected) {
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(8, 0, 8, "object"), ncclSuccess);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(8, 7, 1, "object"), ncclSuccess);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(8, 0, 9, "object"), ncclInvalidArgument);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(8, 7, 2, "object"), ncclInvalidArgument);
+  EXPECT_EQ(ncclRmaSocketProxyValidateRange(8, 8, 1, "object"), ncclInvalidArgument);
+}
+
 }  // namespace
