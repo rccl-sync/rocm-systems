@@ -35,16 +35,6 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 out_dir = sys.argv[1]
 
-if os.path.exists(out_dir):
-    for name in os.listdir(out_dir):
-        path = os.path.join(out_dir, name)
-        if os.path.isfile(path) or os.path.islink(path):
-            os.remove(path)
-        elif os.path.isdir(path):
-            shutil.rmtree(path)
-else:
-    os.makedirs(out_dir)
-
 
 def read_template(name):
     with open(os.path.join(SCRIPT_DIR, name)) as f:
@@ -76,6 +66,18 @@ THE SOFTWARE.
 
 IMPL_HEADER = COPYRIGHT + read_template("ce_reduce_impl.h.in")
 LAUNCHER_TEMPLATE = string.Template(COPYRIGHT + read_template("ce_reduce_launcher.cpp.in"))
+
+# Clear the previous output only after both templates have been read, so a
+# missing or unreadable template fails without destroying usable sources.
+if os.path.exists(out_dir):
+    for name in os.listdir(out_dir):
+        path = os.path.join(out_dir, name)
+        if os.path.isfile(path) or os.path.islink(path):
+            os.remove(path)
+        elif os.path.isdir(path):
+            shutil.rmtree(path)
+else:
+    os.makedirs(out_dir)
 
 TYPES = [
     ("f32", "float"),
