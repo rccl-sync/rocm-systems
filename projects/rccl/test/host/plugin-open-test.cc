@@ -235,6 +235,84 @@ TEST_F(PluginOpenMicrotest, CloseOnlyReleasesTheHandleOpenedForThatType) {
   EXPECT_EQ(g_dl.closeCount[kNet], 1);
 }
 
+void OpenNetAndGinPlugins() {
+  g_dl.installed["librccl-net.so"] = kNet;
+  g_dl.installed["librccl-gin.so"] = kGin;
+  ASSERT_EQ(ncclOpenNetPluginLib(nullptr), kNet);
+  ASSERT_EQ(ncclOpenGinPluginLib(nullptr), kGin);
+}
+
+// The overwritten copies are freed only with their dlclose; LeakSanitizer flags them if the overwrite leaks them.
+TEST_F(PluginOpenMicrotest, GetNetPluginLib_GinThenNetIntoOneSlot_ReleasesTheGinStrings) {
+  ASSERT_NO_FATAL_FAILURE(OpenNetAndGinPlugins());
+  ASSERT_EQ(ncclGetGinPluginLib(ncclPluginTypeRma), kGin);
+  ASSERT_EQ(ncclGetNetPluginLib(ncclPluginTypeRma), kNet);
+  EXPECT_STREQ(ncclGetPluginLibName(ncclPluginTypeRma), "librccl-net.so");
+  EXPECT_EQ(PathOf(kNet), std::string(ncclPluginLibPaths[ncclPluginTypeRma]));
+  EXPECT_STREQ(ncclGetPluginLibName(ncclPluginTypeGin), "librccl-gin.so");
+  EXPECT_EQ(PathOf(kGin), std::string(ncclPluginLibPaths[ncclPluginTypeGin]));
+
+  ASSERT_EQ(ncclClosePluginLib(kNet, ncclPluginTypeRma), ncclSuccess);
+  ASSERT_EQ(ncclClosePluginLib(kGin, ncclPluginTypeGin), ncclSuccess);
+  ASSERT_EQ(ncclClosePluginLib(kNet, ncclPluginTypeNet), ncclSuccess);
+  EXPECT_EQ(2, g_dl.closeCount[kGin]);
+  EXPECT_EQ(2, g_dl.closeCount[kNet]);
+}
+
+TEST_F(PluginOpenMicrotest, GetNetPluginLib_GinThenNetIntoOneSlot_ClosesTheGinLibraryReference) {
+  ASSERT_NO_FATAL_FAILURE(OpenNetAndGinPlugins());
+  ASSERT_EQ(ncclGetGinPluginLib(ncclPluginTypeRma), kGin);
+  ASSERT_EQ(ncclGetNetPluginLib(ncclPluginTypeRma), kNet);
+
+  EXPECT_EQ(1, g_dl.closeCount[kGin]);
+  EXPECT_EQ(0, g_dl.closeCount[kNet]);
+  EXPECT_EQ(2, g_dl.openCount[kNet]);
+  EXPECT_EQ(kNet, libHandles[ncclPluginTypeRma]);
+  EXPECT_EQ(kGin, libHandles[ncclPluginTypeGin]);
+}
+
+TEST_F(PluginOpenMicrotest, GetGinPluginLib_NetThenGinIntoOneSlot_ClosesTheNetLibraryReference) {
+  ASSERT_NO_FATAL_FAILURE(OpenNetAndGinPlugins());
+  ASSERT_EQ(ncclGetNetPluginLib(ncclPluginTypeRma), kNet);
+  ASSERT_EQ(ncclGetGinPluginLib(ncclPluginTypeRma), kGin);
+
+  EXPECT_EQ(1, g_dl.closeCount[kNet]);
+  EXPECT_EQ(0, g_dl.closeCount[kGin]);
+  EXPECT_EQ(2, g_dl.openCount[kGin]);
+  EXPECT_EQ(kGin, libHandles[ncclPluginTypeRma]);
+  EXPECT_EQ(kNet, libHandles[ncclPluginTypeNet]);
+  EXPECT_STREQ(ncclGetPluginLibName(ncclPluginTypeRma), "librccl-gin.so");
+  EXPECT_EQ(PathOf(kGin), std::string(ncclPluginLibPaths[ncclPluginTypeRma]));
+}
+
+TEST_F(PluginOpenMicrotest, GetNetPluginLib_SingleShareIntoEmptySlot_CloseReleasesTheReference) {
+  ASSERT_NO_FATAL_FAILURE(OpenNetAndGinPlugins());
+  ASSERT_EQ(ncclGetNetPluginLib(ncclPluginTypeRma), kNet);
+  EXPECT_TRUE(g_dl.closeCount.empty());
+  EXPECT_EQ(2, g_dl.openCount[kNet]);
+  EXPECT_STREQ(ncclGetPluginLibName(ncclPluginTypeRma), "librccl-net.so");
+
+  ASSERT_EQ(ncclClosePluginLib(kNet, ncclPluginTypeRma), ncclSuccess);
+  EXPECT_EQ((std::map<void*, int>{{kNet, 1}}), g_dl.closeCount);
+  EXPECT_EQ(nullptr, libHandles[ncclPluginTypeRma]);
+  EXPECT_EQ(nullptr, ncclGetPluginLibName(ncclPluginTypeRma));
+  EXPECT_EQ(kNet, libHandles[ncclPluginTypeNet]);
+}
+
+TEST_F(PluginOpenMicrotest, GetGinPluginLib_SingleShareIntoEmptySlot_CloseReleasesTheReference) {
+  ASSERT_NO_FATAL_FAILURE(OpenNetAndGinPlugins());
+  ASSERT_EQ(ncclGetGinPluginLib(ncclPluginTypeRma), kGin);
+  EXPECT_TRUE(g_dl.closeCount.empty());
+  EXPECT_EQ(2, g_dl.openCount[kGin]);
+  EXPECT_STREQ(ncclGetPluginLibName(ncclPluginTypeRma), "librccl-gin.so");
+
+  ASSERT_EQ(ncclClosePluginLib(kGin, ncclPluginTypeRma), ncclSuccess);
+  EXPECT_EQ((std::map<void*, int>{{kGin, 1}}), g_dl.closeCount);
+  EXPECT_EQ(nullptr, libHandles[ncclPluginTypeRma]);
+  EXPECT_EQ(nullptr, ncclPluginLibPaths[ncclPluginTypeRma]);
+  EXPECT_EQ(kGin, libHandles[ncclPluginTypeGin]);
+}
+
 TEST_F(PluginOpenMicrotest, SharingTheNetOrGinLibraryTakesItsOwnReference) {
   EXPECT_EQ(ncclGetNetPluginLib(ncclPluginTypeTuner), nullptr);
   EXPECT_EQ(ncclGetGinPluginLib(ncclPluginTypeRma), nullptr);
@@ -262,24 +340,21 @@ TEST_F(PluginOpenMicrotest, SharingTheNetOrGinLibraryTakesItsOwnReference) {
 
 // rma.cc shares GIN then NET into the RMA slot, and NET overwrites GIN's unreleased reference.
 // Pins AICOMRCCL-2987; a fix flips this pin.
-TEST_F(PluginOpenMicrotest, GetNetPluginLib_KnownBug_GinThenNetIntoOneSlotLeaksTheGinReference) {
+TEST_F(PluginOpenMicrotest, GetNetPluginLib_GinThenNetIntoOneSlotIgnoresAStaleGinClose) {
   g_dl.installed["librccl-net.so"] = kNet;
   g_dl.installed["librccl-gin.so"] = kGin;
   ASSERT_EQ(ncclOpenNetPluginLib(nullptr), kNet);
   ASSERT_EQ(ncclOpenGinPluginLib(nullptr), kGin);
   ASSERT_EQ(ncclGetGinPluginLib(ncclPluginTypeRma), kGin);
-  // The next call drops these copies; free them here so the leak under test stays out of LeakSanitizer.
-  char* ginName = libNames[ncclPluginTypeRma];
-  char* ginPath = ncclPluginLibPaths[ncclPluginTypeRma];
   ASSERT_EQ(ncclGetNetPluginLib(ncclPluginTypeRma), kNet);
-  free(ginName);
-  free(ginPath);
   EXPECT_STREQ(ncclGetPluginLibName(ncclPluginTypeRma), "librccl-net.so");
 
   ASSERT_EQ(ncclClosePluginLib(kGin, ncclPluginTypeRma), ncclSuccess);
+  EXPECT_EQ(libHandles[ncclPluginTypeRma], kNet);
+  EXPECT_STREQ(ncclGetPluginLibName(ncclPluginTypeRma), "librccl-net.so");
   ASSERT_EQ(ncclClosePluginLib(kGin, ncclPluginTypeGin), ncclSuccess);
   EXPECT_EQ(g_dl.openCount[kGin], 2);
-  EXPECT_EQ(g_dl.closeCount[kGin], 1);
+  EXPECT_EQ(g_dl.closeCount[kGin], 2);
 }
 
 // Sharing strdup's the NET library's path, which is NULL when dlinfo failed.
