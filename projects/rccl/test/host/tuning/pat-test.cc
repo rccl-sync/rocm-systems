@@ -88,6 +88,72 @@ class PatMicrotest : public ::testing::Test {
   int enabled_[NCCL_NUM_FUNCTIONS];
 };
 
+TEST_F(PatMicrotest, AvgRepair_RejectsPreMulSum) {
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 2.0f;
+  comm_->tuningContext.generalLatencies[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 3.0f;
+  // Floating-point average arrives as PreMulSum, a scaling PAT ReduceScatter cannot apply.
+  const ncclTuningResult_t floatAvgResult = Sim(ncclFuncReduceScatter, ncclDevPreMulSum, ncclFloat32);
+  EXPECT_EQ(std::make_tuple(0, 2.0f, 3.0f), std::make_tuple(floatAvgResult.valid, Bw(ncclFuncReduceScatter), Lat(ncclFuncReduceScatter)));
+  EXPECT_EQ(1, Sim(ncclFuncReduceScatter, ncclDevSum, ncclFloat32).valid);
+}
+
+TEST_F(PatMicrotest, AvgRepair_RejectsSumPostDiv) {
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 2.5f;
+  comm_->tuningContext.generalLatencies[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 4.0f;
+  // Integer average arrives as SumPostDiv.
+  const ncclTuningResult_t intAvgResult = Sim(ncclFuncReduceScatter, ncclDevSumPostDiv, ncclInt32);
+  EXPECT_EQ(std::make_tuple(0, 2.5f, 4.0f), std::make_tuple(intAvgResult.valid, Bw(ncclFuncReduceScatter), Lat(ncclFuncReduceScatter)));
+  EXPECT_EQ(1, Sim(ncclFuncReduceScatter, ncclDevSum, ncclInt32).valid);
+}
+
+TEST_F(PatMicrotest, AvgRepair_NonScalingReduceScatterPreserved) {
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 2.0f;
+  comm_->tuningContext.generalLatencies[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 3.0f;
+  auto simReduceScatter = [&](ncclRedOp_t redOp, ncclDevRedOp_t devRedOp) {
+    ncclTuningInput_t input{};
+    input.comm = comm_.get();
+    input.func = ncclFuncReduceScatter;
+    input.nBytes = 1 << 20;
+    input.numPipeOps = 1;
+    input.redOp = redOp;
+    input.devRedOp = devRedOp;
+    input.datatype = ncclFloat32;
+    ncclTuningResult_t result = NCCL_TUNING_RESULT_INIT;
+    result.algo = NCCL_ALGO_PAT;
+    result.proto = NCCL_PROTO_SIMPLE;
+    result.valid = 1;
+    EXPECT_EQ(ncclSuccess, ncclTuningPatModelSim(&input, &result, &state_));
+    return result;
+  };
+  const ncclTuningResult_t reduceScatterSum = simReduceScatter(ncclSum, ncclDevSum);
+  const ncclTuningResult_t reduceScatterProd = simReduceScatter(ncclProd, ncclDevProd);
+  const ncclTuningResult_t reduceScatterMin = simReduceScatter(ncclMin, ncclDevMinMax);
+  const ncclTuningResult_t reduceScatterMax = simReduceScatter(ncclMax, ncclDevMinMax);
+  EXPECT_EQ(1, reduceScatterSum.valid);
+  EXPECT_EQ(1, reduceScatterProd.valid);
+  EXPECT_EQ(reduceScatterSum.timeUs, reduceScatterProd.timeUs);
+  EXPECT_EQ(1, reduceScatterMin.valid);
+  EXPECT_EQ(reduceScatterSum.timeUs, reduceScatterMin.timeUs);
+  EXPECT_EQ(1, reduceScatterMax.valid);
+  EXPECT_EQ(reduceScatterSum.timeUs, reduceScatterMax.timeUs);
+  EXPECT_EQ(2.0f, Bw(ncclFuncReduceScatter));
+}
+
+TEST_F(PatMicrotest, AvgRepair_AllGatherIgnoresScalingOps) {
+  comm_->tuningContext.generalBandwidths[ncclFuncAllGather][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 2.0f;
+  comm_->tuningContext.generalLatencies[ncclFuncAllGather][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 3.0f;
+  const ncclTuningResult_t allGatherFloatSum = Sim(ncclFuncAllGather, ncclDevSum, ncclFloat32);
+  const ncclTuningResult_t allGatherPreMulSum = Sim(ncclFuncAllGather, ncclDevPreMulSum, ncclFloat32);
+  const ncclTuningResult_t allGatherIntSum = Sim(ncclFuncAllGather, ncclDevSum, ncclInt32);
+  const ncclTuningResult_t allGatherSumPostDiv = Sim(ncclFuncAllGather, ncclDevSumPostDiv, ncclInt32);
+  EXPECT_EQ(1, allGatherFloatSum.valid);
+  EXPECT_EQ(1, allGatherPreMulSum.valid);
+  EXPECT_EQ(allGatherFloatSum.timeUs, allGatherPreMulSum.timeUs);
+  EXPECT_EQ(1, allGatherIntSum.valid);
+  EXPECT_EQ(1, allGatherSumPostDiv.valid);
+  EXPECT_EQ(allGatherIntSum.timeUs, allGatherSumPostDiv.timeUs);
+}
+
 TEST_F(PatMicrotest, EnableIsOffByDefault) {
   EXPECT_EQ(0, ncclPatEnable(comm_.get()));
 }
@@ -218,7 +284,7 @@ TEST_F(PatMicrotest, SimMultiRpnReduceScatterNeedsAnNvlsReduction) {
   EXPECT_EQ(1, Sim(ncclFuncReduceScatter, ncclDevSum).valid);
 }
 
-TEST_F(PatMicrotest, SimOneRpnReduceScatterAcceptsAnyReduction) {
+TEST_F(PatMicrotest, SimOneRpnReduceScatterAcceptsProduct) {
   comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 2.0f;
   EXPECT_EQ(1, Sim(ncclFuncReduceScatter, ncclDevProd).valid);
 }

@@ -324,6 +324,280 @@ class TuningMicrotest : public ::testing::Test {
   ncclTuner_t plugin_{};
 };
 
+// [RCCL] Average ReduceScatter: PAT rejects the scaling reductions; with no candidate left, Ring/Simple is forced.
+TEST_F(TuningMicrotest, AvgRepair_ForcedPatFloatFallback) {
+  const int patSimple = GeneralId(NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE);
+  const int ringSimple = GeneralId(NCCL_ALGO_RING, NCCL_PROTO_SIMPLE);
+  // PAT init enabled PAT/Simple for ReduceScatter, and the request allows only PAT/Simple.
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 4.5f;
+  ncclTuningInput_t input = MakeInput();
+  input.func = ncclFuncReduceScatter;
+  input.devRedOp = ncclDevPreMulSum;
+  input.datatype = ncclFloat32;
+  input.tuningMask = TuningBit(patSimple);
+  SetMicroEnvAbsent("NCCL_ALGO");
+  SetMicroEnvAbsent("NCCL_PROTO");
+  SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+  std::vector<int> simulated;
+  // The PAT model rejects the scaling ReduceScatter.
+  ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    simulated.push_back(id);
+    tuning->valid = 0;
+    return ncclSuccess;
+  });
+  ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6, 4));
+
+  ncclTuningResult_t floatResult = EmptyResult();
+  ncclResult_t floatStatus = ncclSystemError;
+  RcclUnitTesting::CaptureLog([&] { floatStatus = ncclTuningCompute(&input, &floatResult); });
+  const int floatModelCalls = model.calls;
+  const int floatChannelCalls = channels.calls;
+  EXPECT_EQ(1, floatModelCalls);
+  EXPECT_EQ((std::vector<int>{patSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclSuccess, ringSimple, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, 1, 6, 4, 1, 1), std::make_tuple(floatStatus, floatResult.id, floatResult.algo, floatResult.proto, floatResult.forced, floatResult.nChannels, floatResult.nWarps, floatChannelCalls, g_tuningLastForceMaxTreeThreads));
+}
+
+TEST_F(TuningMicrotest, AvgRepair_ForcedPatIntegerFallback) {
+  const int treeLl = GeneralId(NCCL_ALGO_TREE, NCCL_PROTO_LL);
+  const int patSimple = GeneralId(NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE);
+  const int ringSimple = GeneralId(NCCL_ALGO_RING, NCCL_PROTO_SIMPLE);
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 4.5f;
+  ncclTuningInput_t input = MakeInput();
+  input.func = ncclFuncReduceScatter;
+  input.devRedOp = ncclDevSumPostDiv;
+  input.datatype = ncclInt32;
+  input.tuningMask = TuningBit(treeLl) | TuningBit(patSimple);
+  SetMicroEnvAbsent("NCCL_ALGO");
+  SetMicroEnvAbsent("NCCL_PROTO");
+  SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+  std::vector<int> simulated;
+  // Tree/LL is rejected for its own reasons and PAT rejects the scaling ReduceScatter.
+  ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    simulated.push_back(id);
+    tuning->valid = 0;
+    return ncclSuccess;
+  });
+  ScopedHook channels(g_tuningGetChannels, ChannelsReturning(3, 8));
+
+  ncclTuningResult_t intResult = EmptyResult();
+  ncclResult_t intStatus = ncclSystemError;
+  RcclUnitTesting::CaptureLog([&] { intStatus = ncclTuningCompute(&input, &intResult); });
+  const int intModelCalls = model.calls;
+  const int intChannelCalls = channels.calls;
+  EXPECT_EQ(2, intModelCalls);
+  EXPECT_EQ((std::vector<int>{treeLl, patSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclSuccess, ringSimple, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, 1, 3, 8, 1), std::make_tuple(intStatus, intResult.id, intResult.algo, intResult.proto, intResult.forced, intResult.nChannels, intResult.nWarps, intChannelCalls));
+}
+
+TEST_F(TuningMicrotest, AvgRepair_FallbackChannelErrorPropagates) {
+  const int patSimple = GeneralId(NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE);
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 4.5f;
+  ncclTuningInput_t input = MakeInput();
+  input.func = ncclFuncReduceScatter;
+  input.devRedOp = ncclDevPreMulSum;
+  input.datatype = ncclFloat32;
+  input.tuningMask = TuningBit(patSimple);
+  SetMicroEnvAbsent("NCCL_ALGO");
+  SetMicroEnvAbsent("NCCL_PROTO");
+  SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+  std::vector<int> simulated;
+  ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    simulated.push_back(id);
+    tuning->valid = 0;
+    return ncclSuccess;
+  });
+  int channelAlgo = -2;
+  int channelProto = -2;
+  ScopedHook channels(g_tuningGetChannels, [&](ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    channelAlgo = tuning->algo;
+    channelProto = tuning->proto;
+    return ncclRemoteError;
+  });
+
+  ncclTuningResult_t errorResult = EmptyResult();
+  errorResult.id = 123;
+  errorResult.algo = NCCL_ALGO_PAT;
+  ncclResult_t errorStatus = ncclSuccess;
+  RcclUnitTesting::CaptureLog([&] { errorStatus = ncclTuningCompute(&input, &errorResult); });
+  const int errorModelCalls = model.calls;
+  const int errorChannelCalls = channels.calls;
+  EXPECT_EQ(1, errorModelCalls);
+  EXPECT_EQ((std::vector<int>{patSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclRemoteError, 1, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, 123, NCCL_ALGO_PAT), std::make_tuple(errorStatus, errorChannelCalls, channelAlgo, channelProto, errorResult.id, errorResult.algo));
+}
+
+TEST_F(TuningMicrotest, AvgRepair_DisabledPatDoesNotFallback) {
+  const int patSimple = GeneralId(NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE);
+  ncclTuningInput_t input = MakeInput();
+  input.func = ncclFuncReduceScatter;
+  input.devRedOp = ncclDevPreMulSum;
+  input.datatype = ncclFloat32;
+  input.tuningMask = TuningBit(patSimple);
+  {
+    // PAT off: PAT init never wrote the ReduceScatter slot.
+    comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 0.0f;
+    SetMicroEnvAbsent("NCCL_ALGO");
+    SetMicroEnvAbsent("NCCL_PROTO");
+    SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+    std::vector<int> simulated;
+    ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+      simulated.push_back(id);
+      tuning->valid = 0;
+      return ncclSuccess;
+    });
+    ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+    ncclTuningResult_t unsetResult = EmptyResult();
+    ncclResult_t unsetStatus = ncclSuccess;
+    RcclUnitTesting::CaptureLog([&] { unsetStatus = ncclTuningCompute(&input, &unsetResult); });
+    const int unsetModelCalls = model.calls;
+    const int unsetChannelCalls = channels.calls;
+    EXPECT_EQ(1, unsetModelCalls);
+    EXPECT_EQ((std::vector<int>{patSimple}), simulated);
+    EXPECT_EQ(std::make_tuple(ncclInternalError, 0, NCCL_ALGO_UNDEF, NCCL_PROTO_UNDEF), std::make_tuple(unsetStatus, unsetChannelCalls, unsetResult.algo, unsetResult.proto));
+  }
+  {
+    // PAT init hard-disabled ReduceScatter.
+    comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = -1.0f;
+    SetMicroEnvAbsent("NCCL_ALGO");
+    SetMicroEnvAbsent("NCCL_PROTO");
+    SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+    std::vector<int> simulated;
+    ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+      simulated.push_back(id);
+      tuning->valid = 0;
+      return ncclSuccess;
+    });
+    ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+    ncclTuningResult_t disabledResult = EmptyResult();
+    ncclResult_t disabledStatus = ncclSuccess;
+    RcclUnitTesting::CaptureLog([&] { disabledStatus = ncclTuningCompute(&input, &disabledResult); });
+    const int disabledModelCalls = model.calls;
+    const int disabledChannelCalls = channels.calls;
+    EXPECT_EQ(1, disabledModelCalls);
+    EXPECT_EQ((std::vector<int>{patSimple}), simulated);
+    EXPECT_EQ(std::make_tuple(ncclInternalError, 0, NCCL_ALGO_UNDEF, NCCL_PROTO_UNDEF), std::make_tuple(disabledStatus, disabledChannelCalls, disabledResult.algo, disabledResult.proto));
+  }
+}
+
+TEST_F(TuningMicrotest, AvgRepair_ExcludedPatDoesNotFallback) {
+  const int treeLl = GeneralId(NCCL_ALGO_TREE, NCCL_PROTO_LL);
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 4.5f;
+  ncclTuningInput_t input = MakeInput();
+  input.func = ncclFuncReduceScatter;
+  input.devRedOp = ncclDevPreMulSum;
+  input.datatype = ncclFloat32;
+  input.tuningMask = TuningBit(treeLl);
+  SetMicroEnvAbsent("NCCL_ALGO");
+  SetMicroEnvAbsent("NCCL_PROTO");
+  SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+  std::vector<int> simulated;
+  ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    simulated.push_back(id);
+    tuning->valid = 0;
+    return ncclSuccess;
+  });
+  ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+
+  ncclTuningResult_t excludedResult = EmptyResult();
+  ncclResult_t excludedStatus = ncclSuccess;
+  RcclUnitTesting::CaptureLog([&] { excludedStatus = ncclTuningCompute(&input, &excludedResult); });
+  const int excludedModelCalls = model.calls;
+  const int excludedChannelCalls = channels.calls;
+  // PAT is never simulated: only the requested Tree/LL candidate is.
+  EXPECT_EQ(1, excludedModelCalls);
+  EXPECT_EQ((std::vector<int>{treeLl}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclInternalError, 0, NCCL_ALGO_UNDEF, NCCL_PROTO_UNDEF), std::make_tuple(excludedStatus, excludedChannelCalls, excludedResult.algo, excludedResult.proto));
+}
+
+TEST_F(TuningMicrotest, AvgRepair_NonAvgAndSymOnlyRemainInvalid) {
+  const int patSimple = GeneralId(NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE);
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 4.5f;
+  {
+    // A sum needs no scaling, so a rejected PAT candidate is an unrelated failure.
+    ncclTuningInput_t input = MakeInput();
+    input.func = ncclFuncReduceScatter;
+    input.devRedOp = ncclDevSum;
+    input.datatype = ncclFloat32;
+    input.tuningMask = TuningBit(patSimple);
+    SetMicroEnvAbsent("NCCL_ALGO");
+    SetMicroEnvAbsent("NCCL_PROTO");
+    SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+    std::vector<int> simulated;
+    ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+      simulated.push_back(id);
+      tuning->valid = 0;
+      return ncclSuccess;
+    });
+    ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+    ncclTuningResult_t sumResult = EmptyResult();
+    ncclResult_t sumStatus = ncclSuccess;
+    RcclUnitTesting::CaptureLog([&] { sumStatus = ncclTuningCompute(&input, &sumResult); });
+    const int sumModelCalls = model.calls;
+    const int sumChannelCalls = channels.calls;
+    EXPECT_EQ(1, sumModelCalls);
+    EXPECT_EQ((std::vector<int>{patSimple}), simulated);
+    EXPECT_EQ(std::make_tuple(ncclInternalError, 0, NCCL_ALGO_UNDEF, NCCL_PROTO_UNDEF), std::make_tuple(sumStatus, sumChannelCalls, sumResult.algo, sumResult.proto));
+  }
+  {
+    // A symmetric-only average probe: its one symmetric kernel is simulated once and rejected.
+    ncclTuningInput_t input = MakeInput();
+    input.func = ncclFuncReduceScatter;
+    input.devRedOp = ncclDevPreMulSum;
+    input.datatype = ncclFloat32;
+    input.tuningMask = TuningBit(symSecond);
+    SetMicroEnvAbsent("NCCL_ALGO");
+    SetMicroEnvAbsent("NCCL_PROTO");
+    SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+    std::vector<int> simulated;
+    ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+      simulated.push_back(id);
+      tuning->valid = 0;
+      return ncclSuccess;
+    });
+    ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+    ncclTuningResult_t symOnlyResult = EmptyResult();
+    ncclResult_t symOnlyStatus = ncclSuccess;
+    RcclUnitTesting::CaptureLog([&] { symOnlyStatus = ncclTuningCompute(&input, &symOnlyResult); });
+    const int symOnlyModelCalls = model.calls;
+    const int symOnlyChannelCalls = channels.calls;
+    EXPECT_EQ(1, symOnlyModelCalls);
+    EXPECT_EQ((std::vector<int>{symSecond}), simulated);
+    EXPECT_EQ(std::make_tuple(ncclInternalError, 0, NCCL_ALGO_UNDEF, NCCL_PROTO_UNDEF, int(ncclSymkKernelId_Count)), std::make_tuple(symOnlyStatus, symOnlyChannelCalls, symOnlyResult.algo, symOnlyResult.proto, int(symOnlyResult.symKernelId)));
+  }
+}
+
+TEST_F(TuningMicrotest, AvgRepair_ValidAlternativePreserved) {
+  const int treeLl = GeneralId(NCCL_ALGO_TREE, NCCL_PROTO_LL);
+  const int patSimple = GeneralId(NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE);
+  comm_->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = 4.5f;
+  ncclTuningInput_t input = MakeInput();
+  input.func = ncclFuncReduceScatter;
+  input.devRedOp = ncclDevPreMulSum;
+  input.datatype = ncclFloat32;
+  input.tuningMask = TuningBit(treeLl) | TuningBit(patSimple);
+  SetMicroEnvAbsent("NCCL_ALGO");
+  SetMicroEnvAbsent("NCCL_PROTO");
+  SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+  std::vector<int> simulated;
+  // PAT rejects the scaling ReduceScatter; Tree/LL stays a valid alternative.
+  ScopedHook model(g_tuningCostModelSimModel, [&](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    simulated.push_back(id);
+    tuning->valid = id == treeLl;
+    tuning->timeUs = 2.0f;
+    return ncclSuccess;
+  });
+  ScopedHook channels(g_tuningGetChannels, ChannelsReturning(5, 2));
+
+  ncclTuningResult_t alternativeResult = EmptyResult();
+  ncclResult_t alternativeStatus = ncclSystemError;
+  RcclUnitTesting::CaptureLog([&] { alternativeStatus = ncclTuningCompute(&input, &alternativeResult); });
+  const int alternativeModelCalls = model.calls;
+  const int alternativeChannelCalls = channels.calls;
+  EXPECT_EQ(2, alternativeModelCalls);
+  EXPECT_EQ((std::vector<int>{treeLl, patSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclSuccess, treeLl, NCCL_ALGO_TREE, NCCL_PROTO_LL, 5, 1), std::make_tuple(alternativeStatus, alternativeResult.id, alternativeResult.algo, alternativeResult.proto, alternativeResult.nChannels, alternativeChannelCalls));
+}
+
 TEST_F(TuningMicrotest, ResultListPushesAtFrontAndFreesEveryNode) {
   ncclTuningResultList_t list{};
   ncclTuningResult_t first = EmptyResult();

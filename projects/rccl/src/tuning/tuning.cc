@@ -251,6 +251,23 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
       }
     }
     NCCLCHECKGOTO(ncclTuningSelectBestTuning(&tunings, &bestTuning), ret, exit);
+    // [RCCL] The PAT model rejects ReduceScatter with a scaling reduction (average). When that leaves no candidate
+    // although PAT/Simple was enabled and requested, force Ring/Simple; channels are then selected as usual.
+    if (bestTuning.algo == NCCL_ALGO_UNDEF && bestTuning.proto == NCCL_PROTO_UNDEF &&
+        bestTuning.symKernelId == ncclSymkKernelId_Count && bestTuning.ceMethodId == ncclCeMethodId_Count &&
+        input->func == ncclFuncReduceScatter &&
+        (input->devRedOp == ncclDevPreMulSum || input->devRedOp == ncclDevSumPostDiv) &&
+        input->tuningMask.test(NCCL_ALGO_PAT * NCCL_NUM_PROTOCOLS + NCCL_PROTO_SIMPLE) &&
+        input->comm->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] > 0.0f) {
+      bestTuning.id = NCCL_ALGO_RING * NCCL_NUM_PROTOCOLS + NCCL_PROTO_SIMPLE;
+      bestTuning.valid = 1;
+      bestTuning.algo = NCCL_ALGO_RING;
+      bestTuning.proto = NCCL_PROTO_SIMPLE;
+      bestTuning.nChannels = 0;
+      bestTuning.maxChannels = 0;
+      bestTuning.nWarps = 0;
+      bestTuning.forced = 1;
+    }
   }
   if (bestTuning.algo != NCCL_ALGO_UNDEF && bestTuning.proto != NCCL_PROTO_UNDEF) {
     NCCLCHECKGOTO(ncclTuningGetChannels(input, &bestTuning, /*forceMaxTreeThreads=*/true), ret, exit);
