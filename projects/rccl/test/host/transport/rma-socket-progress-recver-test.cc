@@ -752,4 +752,124 @@ TEST_F(RmaSocketProgressRecverMicrotest, ProgressPeerRecv_GetResponseControlRece
   EXPECT_EQ(scene.receivers[0].recvState, ncclRmaSocketProxyRecvStateControlMsg);
 }
 
+
+TEST_F(RmaSocketProgressRecverMicrotest, Boundary_WideSignal) {
+  Scene scene;
+  alignas(uint64_t) std::array<unsigned char, 24> device{};
+  alignas(uint64_t) std::array<unsigned char, 24> bar{};
+  bar.fill(0xa5);
+  // The low word carries into the high word, and the delta does not fit in 32 bits.
+  const uint64_t initial = 0x00000001fffffffeull;
+  const uint64_t delta = 0x0000000300000005ull;
+  const uint64_t expected = 0x0000000500000003ull;
+  std::memcpy(bar.data() + sizeof(uint64_t), &initial, sizeof(initial));
+  const auto before = bar;
+  std::vector<ncclRmaSocketProxyMrHandle> handles{
+      Scene::MakeGdrMappedMr(device.data(), device.size(), bar.data(), gdr_mh_t{41})};
+  handles[0].mrId = 41;
+  handles[0].type = NCCL_PTR_CUDA;
+  scene.LinkMrs(handles);
+  auto& receiver = scene.receivers[0];
+  receiver.controlMsg.type = ncclRmaSocketProxyMsgTypeIput;
+  receiver.controlMsg.status = ncclSuccess;
+  receiver.controlMsg.opFlags = NCCL_RMA_SOCKET_OP_HAS_SIGNAL;
+  receiver.controlMsg.size = 0;
+  receiver.controlMsg.signalMrId = 41;
+  receiver.controlMsg.signalOff = sizeof(uint64_t);
+  receiver.controlMsg.signalOp = NCCL_NET_SIGNAL_OP_ADD;
+  receiver.controlMsg.signalValue = delta;
+  ScopedHook copyFrom(g_wrapGdrCopyFromMapping, [&bar](gdr_mh_t mh, void* host, const void* map, size_t size) {
+    EXPECT_EQ(mh.h, 41u);
+    EXPECT_EQ(map, bar.data() + sizeof(uint64_t));
+    EXPECT_EQ(size, sizeof(uint64_t));
+    std::memcpy(host, map, size);
+    return ncclSuccess;
+  });
+  ScopedHook copyTo(g_wrapGdrCopyToMapping, [&bar](gdr_mh_t mh, void* map, const void* host, size_t size) {
+    EXPECT_EQ(mh.h, 41u);
+    EXPECT_EQ(map, bar.data() + sizeof(uint64_t));
+    EXPECT_EQ(size, sizeof(uint64_t));
+    std::memcpy(map, host, size);
+    return ncclSuccess;
+  });
+
+  ASSERT_EQ(ncclRmaSocketProxyStartRecvPut(&scene.comm, 0), ncclSuccess);
+  EXPECT_EQ(receiver.signalDelta, delta);
+  EXPECT_EQ(receiver.signalPtr, device.data() + sizeof(uint64_t));
+  EXPECT_EQ(handles[0].recvActiveOps, 1);
+  ASSERT_EQ(ncclRmaSocketProxyCompleteRecvPayload(&scene.comm, 0), ncclSuccess);
+
+  EXPECT_EQ(copyFrom.calls, 1);
+  EXPECT_EQ(copyTo.calls, 1);
+  uint64_t result = 0;
+  std::memcpy(&result, bar.data() + sizeof(uint64_t), sizeof(result));
+  EXPECT_EQ(result, expected);
+  EXPECT_TRUE(std::equal(bar.begin(), bar.begin() + sizeof(uint64_t), before.begin()));
+  EXPECT_TRUE(std::equal(bar.begin() + 2 * sizeof(uint64_t), bar.end(), before.begin() + 2 * sizeof(uint64_t)));
+  EXPECT_EQ(device, (std::array<unsigned char, 24>{}));
+  EXPECT_EQ(handles[0].recvActiveOps, 0);
+  EXPECT_EQ(receiver.recvState, ncclRmaSocketProxyRecvStateControlMsg);
+}
+
+TEST_F(RmaSocketProgressRecverMicrotest, Boundary_SignalWrapsAroundWithSmallDelta) {
+  Scene scene;
+  alignas(uint64_t) std::array<unsigned char, 24> device{};
+  alignas(uint64_t) std::array<unsigned char, 24> bar{};
+  bar.fill(0x3c);
+  const uint64_t nearMax = ~uint64_t{0} - 1;
+  std::memcpy(bar.data() + sizeof(uint64_t), &nearMax, sizeof(nearMax));
+  const auto before = bar;
+  std::vector<ncclRmaSocketProxyMrHandle> handles{
+      Scene::MakeGdrMappedMr(device.data(), device.size(), bar.data(), gdr_mh_t{42})};
+  handles[0].mrId = 42;
+  handles[0].type = NCCL_PTR_CUDA;
+  scene.LinkMrs(handles);
+  auto& receiver = scene.receivers[0];
+  ScopedHook copyFrom(g_wrapGdrCopyFromMapping, [](gdr_mh_t, void* host, const void* map, size_t size) {
+    std::memcpy(host, map, size);
+    return ncclSuccess;
+  });
+  ScopedHook copyTo(g_wrapGdrCopyToMapping, [](gdr_mh_t, void* map, const void* host, size_t size) {
+    std::memcpy(map, host, size);
+    return ncclSuccess;
+  });
+  auto readSignal = [&bar]() {
+    uint64_t value = 0;
+    std::memcpy(&value, bar.data() + sizeof(uint64_t), sizeof(value));
+    return value;
+  };
+
+  receiver.controlMsg.type = ncclRmaSocketProxyMsgTypeIput;
+  receiver.controlMsg.status = ncclSuccess;
+  receiver.controlMsg.opFlags = NCCL_RMA_SOCKET_OP_HAS_SIGNAL;
+  receiver.controlMsg.signalMrId = 42;
+  receiver.controlMsg.signalOff = sizeof(uint64_t);
+  receiver.controlMsg.signalOp = NCCL_NET_SIGNAL_OP_ADD;
+  receiver.controlMsg.signalValue = 3;
+  ASSERT_EQ(ncclRmaSocketProxyStartRecvPut(&scene.comm, 0), ncclSuccess);
+  ASSERT_EQ(ncclRmaSocketProxyCompleteRecvPayload(&scene.comm, 0), ncclSuccess);
+  EXPECT_EQ(readSignal(), 1u);
+
+  const uint64_t max = ~uint64_t{0};
+  std::memcpy(bar.data() + sizeof(uint64_t), &max, sizeof(max));
+  receiver.controlMsg.type = ncclRmaSocketProxyMsgTypeIput;
+  receiver.controlMsg.status = ncclSuccess;
+  receiver.controlMsg.opFlags = NCCL_RMA_SOCKET_OP_HAS_SIGNAL;
+  receiver.controlMsg.signalMrId = 42;
+  receiver.controlMsg.signalOff = sizeof(uint64_t);
+  receiver.controlMsg.signalOp = NCCL_NET_SIGNAL_OP_INC;
+  receiver.controlMsg.signalValue = 0;
+  ASSERT_EQ(ncclRmaSocketProxyStartRecvPut(&scene.comm, 0), ncclSuccess);
+  EXPECT_EQ(receiver.signalDelta, 1u);
+  ASSERT_EQ(ncclRmaSocketProxyCompleteRecvPayload(&scene.comm, 0), ncclSuccess);
+  EXPECT_EQ(readSignal(), 0u);
+
+  EXPECT_EQ(copyFrom.calls, 2);
+  EXPECT_EQ(copyTo.calls, 2);
+  EXPECT_TRUE(std::equal(bar.begin(), bar.begin() + sizeof(uint64_t), before.begin()));
+  EXPECT_TRUE(std::equal(bar.begin() + 2 * sizeof(uint64_t), bar.end(), before.begin() + 2 * sizeof(uint64_t)));
+  EXPECT_EQ(device, (std::array<unsigned char, 24>{}));
+  EXPECT_EQ(handles[0].recvActiveOps, 0);
+}
+
 }  // namespace
