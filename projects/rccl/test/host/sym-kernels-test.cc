@@ -136,6 +136,73 @@ class SymKernelMaskTest : public SymKernelMicrotest {
   void MakeTmaIncapableComm() { SetSymkArch(comm_.get(), "gfx950", 95, /*warpSize=*/64); }
 };
 
+// The fixture's 4-rank comm with lsaRanks per LSA team and the GIN kernels enabled; the hooks live through the call.
+ncclSymkKernelMask AvgGuardMask(ncclComm* comm, ncclFunc_t coll, int red, ncclDataType_t ty, int lsaRanks) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [lsaRanks](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = lsaRanks;
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  return ncclSymkMask(comm, coll, red, ty, /*nElts=*/1024);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_Float16RailRejected) {
+  ASSERT_TRUE(KernelBitSet(AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat16, /*lsaRanks=*/2),
+                           ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD));
+  ncclSymkKernelMask f16AvgMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat16, /*lsaRanks=*/2);
+  EXPECT_EQ(f16AvgMask, 0u);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_Float8E4RailRejected) {
+  ASSERT_TRUE(KernelBitSet(AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat8e4m3, /*lsaRanks=*/2),
+                           ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD));
+  ncclSymkKernelMask e4m3AvgMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat8e4m3, /*lsaRanks=*/2);
+  EXPECT_EQ(e4m3AvgMask, 0u);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_Float8E5RailRejected) {
+  ASSERT_TRUE(KernelBitSet(AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat8e5m2, /*lsaRanks=*/2),
+                           ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD));
+  ncclSymkKernelMask e5m2AvgMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat8e5m2, /*lsaRanks=*/2);
+  EXPECT_EQ(e5m2AvgMask, 0u);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_NarrowSumPreserved) {
+  ncclSymkKernelMask f16SumMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat16, /*lsaRanks=*/2);
+  EXPECT_EQ(KernelBitSet(f16SumMask, ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD), true);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_WideAveragePreserved) {
+  ncclSymkKernelMask f32AvgMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat32, /*lsaRanks=*/2);
+  ncclSymkKernelMask bf16AvgMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclBfloat16, /*lsaRanks=*/2);
+  EXPECT_EQ(std::make_tuple(KernelBitSet(f32AvgMask, ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD), KernelBitSet(bf16AvgMask, ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD)), std::make_tuple(true, true));
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_OneRankTeamPreserved) {
+  ncclSymkKernelMask oneRankTeamAvgMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat16, /*lsaRanks=*/1);
+  EXPECT_EQ(KernelBitSet(oneRankTeamAvgMask, ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD), true);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_AllGatherPreserved) {
+  ncclSymkKernelMask f16AllGatherMask =
+      AvgGuardMask(comm_.get(), ncclFuncAllGather, ncclDevSumPostDiv, ncclFloat16, /*lsaRanks=*/2);
+  EXPECT_EQ(KernelBitSet(f16AllGatherMask, ncclSymkKernelId_AllGather_RailRing_LsaST), true);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_SingleTeamLocalReductionPreserved) {
+  ncclSymkKernelMask singleTeamAvgMask =
+      AvgGuardMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat16, /*lsaRanks=*/4);
+  EXPECT_EQ(KernelBitSet(singleTeamAvgMask, ncclSymkKernelId_ReduceScatter_LD), true);
+}
+
 TEST_F(SymKernelMaskTest, JustBelow2GB_LLKernelSurvives) {
   size_t nElts = NEltsForBytes((size_t(2) << 30) - NCCL_SYM_KERNEL_CELL_SIZE);
   ncclSymkKernelMask kmask = ncclSymkMask(comm_.get(), ncclFuncAllReduce, ncclDevSum, kTy, nElts);

@@ -853,11 +853,18 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 
   bool const hasGin = ncclParamSymGinKernelsEnable() != 0 && !comm->symkState.ginBackendUnsupported &&
                       !ginWindowsUnregistered;
-  bool const hasMultipleLsaTeams = ncclTeamLsa(comm).nRanks < comm->nRanks;
+  int const lsaRanks = ncclTeamLsa(comm).nRanks;
+  bool const hasMultipleLsaTeams = lsaRanks < comm->nRanks;
   if (hasMultipleLsaTeams) {
     kmask &= kernelMask_GinCapable | kernelMask_A2A;
     if (!hasGin) kmask &= ~(kernelMask_GinOnly | kernelMask_A2A);
     if (comm->globalGinSupport != NCCL_GIN_CONNECTION_FULL) kmask &= ~kernelMask_A2A;
+    // ReduceScatter_RailA2A stores each LSA team's partial sum in the user type before the average scales it,
+    // which f16 and fp8 can overflow once more than one rank feeds the partial.
+    if (coll == ncclFuncReduceScatter && red == ncclDevSumPostDiv && lsaRanks > 1 &&
+        (ty == ncclFloat16 || ty == ncclFloat8e4m3 || ty == ncclFloat8e5m2)) {
+      kmask &= ~kernelMask_GinOnly;
+    }
   } else {
     kmask &= ~kernelMask_GinOnly;
   }
