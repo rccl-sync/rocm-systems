@@ -184,6 +184,24 @@ static ncclResult_t ncclTuningSelectBestTuning(
 }
 
 /*
+  [RCCL] PAT ReduceScatter cannot apply the scaling average needs (PreMulSum for floating point, SumPostDiv for
+  integers), so the PAT model rejects it. When that leaves no valid tuning although PAT/Simple was enabled for the
+  function and included in the candidate mask, average must still run, so fall back to Ring/Simple.
+*/
+static bool ncclTuningNeedsPatAvgFallback(struct ncclTuningInput_t* const input,
+                                          const struct ncclTuningResult_t& bestTuning) {
+  constexpr int patSimpleId = NCCL_ALGO_PAT * NCCL_NUM_PROTOCOLS + NCCL_PROTO_SIMPLE;
+  if (input->func != ncclFuncReduceScatter) return false;
+  if (input->devRedOp != ncclDevPreMulSum && input->devRedOp != ncclDevSumPostDiv) return false;
+  if (bestTuning.algo != NCCL_ALGO_UNDEF || bestTuning.proto != NCCL_PROTO_UNDEF ||
+      bestTuning.symKernelId != ncclSymkKernelId_Count || bestTuning.ceMethodId != ncclCeMethodId_Count) {
+    return false;
+  }
+  if (!input->tuningMask.test(patSimpleId)) return false;
+  return input->comm->tuningContext.enabled[patSimpleId][ncclTuningFuncIndex(input->func)] != 0;
+}
+
+/*
   Get the best tuning for the given input.
   Simulates the all tunings for the given input and engages the tuner plugin if defined.
   Then selects the best tuning from all the tuning results and returns that to the caller.
@@ -251,6 +269,14 @@ ncclResult_t ncclTuningCompute(struct ncclTuningInput_t* const input, struct ncc
       }
     }
     NCCLCHECKGOTO(ncclTuningSelectBestTuning(&tunings, &bestTuning), ret, exit);
+    if (ncclTuningNeedsPatAvgFallback(input, bestTuning)) {
+      // Channels are selected below exactly as for a modeled Ring/Simple result.
+      bestTuning.id = NCCL_ALGO_RING * NCCL_NUM_PROTOCOLS + NCCL_PROTO_SIMPLE;
+      bestTuning.valid = 1;
+      bestTuning.algo = NCCL_ALGO_RING;
+      bestTuning.proto = NCCL_PROTO_SIMPLE;
+      bestTuning.forced = input->comm->tuningContext.forced[ncclTuningFuncIndex(input->func)] ? 1 : 0;
+    }
   }
   if (bestTuning.algo != NCCL_ALGO_UNDEF && bestTuning.proto != NCCL_PROTO_UNDEF) {
     NCCLCHECKGOTO(ncclTuningGetChannels(input, &bestTuning, /*forceMaxTreeThreads=*/true), ret, exit);

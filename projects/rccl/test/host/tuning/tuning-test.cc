@@ -324,6 +324,188 @@ class TuningMicrotest : public ::testing::Test {
   ncclTuner_t plugin_{};
 };
 
+constexpr int avgRepairPatSimple = GeneralId(NCCL_ALGO_PAT, NCCL_PROTO_SIMPLE);
+
+// Enablement, the forced flag and PAT bandwidth are independent ReduceScatter inputs.
+void AvgRepairConfigure(ncclComm* comm, int patEnabled, int forced, float patBandwidth) {
+  const int rs = ncclTuningFuncIndex(ncclFuncReduceScatter);
+  comm->tuningContext.enabled[avgRepairPatSimple][rs] = patEnabled;
+  comm->tuningContext.forced[rs] = forced;
+  comm->tuningContext.generalBandwidths[ncclFuncReduceScatter][NCCL_ALGO_PAT][NCCL_PROTO_SIMPLE] = patBandwidth;
+}
+
+ncclTuningInput_t AvgRepairInput(ncclTuningInput_t input, ncclDevRedOp_t op, ncclDataType_t type,
+                                 rcclTuningMask mask) {
+  input.func = ncclFuncReduceScatter;
+  input.devRedOp = op;
+  input.datatype = type;
+  input.tuningMask = mask;
+  return input;
+}
+
+// Records every simulated id; only validId comes back valid, so any other id (PAT included) is a rejected candidate.
+ComputeTuningHook AvgRepairModel(std::vector<int>& simulated, int validId = -1) {
+  return [&simulated, validId](int id, ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    simulated.push_back(id);
+    tuning->valid = id == validId;
+    tuning->timeUs = 5.0f;
+    return ncclSuccess;
+  };
+}
+
+// Runs selection with no NCCL_ALGO/NCCL_PROTO/NCCL_SYM_KERNEL configuration, keeping the failure warning quiet.
+ncclResult_t AvgRepairCompute(ncclTuningInput_t* input, ncclTuningResult_t* result) {
+  SetMicroEnvAbsent("NCCL_ALGO");
+  SetMicroEnvAbsent("NCCL_PROTO");
+  SetMicroEnvAbsent("NCCL_SYM_KERNEL");
+  ncclResult_t status = ncclSuccess;
+  RcclUnitTesting::CaptureLog([&] { status = ncclTuningCompute(input, result); });
+  return status;
+}
+
+TEST_F(TuningMicrotest, AvgRepair_ForcedPatFloatFallback) {
+  AvgRepairConfigure(comm_.get(), 1, 1, 4.5f);
+  ncclTuningInput_t input =
+      AvgRepairInput(MakeInput(), ncclDevPreMulSum, ncclFloat32, TuningBit(avgRepairPatSimple));
+  std::vector<int> simulated;
+  ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated));
+  ScopedHook channels(g_tuningGetChannels, [](ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    EXPECT_EQ(NCCL_ALGO_RING, tuning->algo);
+    EXPECT_EQ(NCCL_PROTO_SIMPLE, tuning->proto);
+    EXPECT_EQ(1, tuning->forced);
+    tuning->nChannels = 6;
+    return ncclSuccess;
+  });
+
+  ncclTuningResult_t floatResult = EmptyResult();
+  const ncclResult_t floatStatus = AvgRepairCompute(&input, &floatResult);
+  const int floatChannelCalls = channels.calls;
+  EXPECT_EQ((std::vector<int>{avgRepairPatSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclSuccess, 1, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, 1, 6, 1), std::make_tuple(floatStatus, floatResult.valid, floatResult.algo, floatResult.proto, floatResult.forced, floatResult.nChannels, floatChannelCalls));
+  EXPECT_EQ(ncclSymkKernelId_Count, floatResult.symKernelId);
+  EXPECT_EQ(ncclCeMethodId_Count, floatResult.ceMethodId);
+}
+
+// A missing PAT bandwidth measurement does not block the fallback, and an unforced choice stays unforced.
+TEST_F(TuningMicrotest, AvgRepair_ForcedPatIntegerFallback) {
+  AvgRepairConfigure(comm_.get(), 1, 0, -1.0f);
+  ncclTuningInput_t input =
+      AvgRepairInput(MakeInput(), ncclDevSumPostDiv, ncclInt32, TuningBit(avgRepairPatSimple));
+  std::vector<int> simulated;
+  ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated));
+  ScopedHook channels(g_tuningGetChannels, [](ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    EXPECT_EQ(NCCL_ALGO_RING, tuning->algo);
+    EXPECT_EQ(NCCL_PROTO_SIMPLE, tuning->proto);
+    EXPECT_EQ(0, tuning->forced);
+    tuning->nChannels = 6;
+    return ncclSuccess;
+  });
+
+  ncclTuningResult_t integerResult = EmptyResult();
+  const ncclResult_t integerStatus = AvgRepairCompute(&input, &integerResult);
+  const int integerChannelCalls = channels.calls;
+  EXPECT_EQ((std::vector<int>{avgRepairPatSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclSuccess, 1, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, 0, 6, 1), std::make_tuple(integerStatus, integerResult.valid, integerResult.algo, integerResult.proto, integerResult.forced, integerResult.nChannels, integerChannelCalls));
+  EXPECT_EQ(ncclSymkKernelId_Count, integerResult.symKernelId);
+  EXPECT_EQ(ncclCeMethodId_Count, integerResult.ceMethodId);
+}
+
+TEST_F(TuningMicrotest, AvgRepair_FallbackChannelErrorPropagates) {
+  AvgRepairConfigure(comm_.get(), 1, 1, 4.5f);
+  ncclTuningInput_t input =
+      AvgRepairInput(MakeInput(), ncclDevPreMulSum, ncclFloat32, TuningBit(avgRepairPatSimple));
+  std::vector<int> simulated;
+  int channelAlgo = NCCL_ALGO_UNDEF;
+  ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated));
+  ScopedHook channels(g_tuningGetChannels, [&](ncclTuningInput_t*, ncclTuningResult_t* tuning) {
+    channelAlgo = tuning->algo;
+    return ncclRemoteError;
+  });
+
+  ncclTuningResult_t errorResult = EmptyResult();
+  errorResult.id = 123;
+  errorResult.algo = NCCL_ALGO_PAT;
+  const ncclResult_t errorStatus = AvgRepairCompute(&input, &errorResult);
+  const int errorChannelCalls = channels.calls;
+  EXPECT_EQ((std::vector<int>{avgRepairPatSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclRemoteError, 1, NCCL_ALGO_RING, 123, NCCL_ALGO_PAT), std::make_tuple(errorStatus, errorChannelCalls, channelAlgo, errorResult.id, errorResult.algo));
+}
+
+// Enablement is never inferred from the positive PAT bandwidth.
+TEST_F(TuningMicrotest, AvgRepair_DisabledPatDoesNotFallback) {
+  AvgRepairConfigure(comm_.get(), 0, 1, 4.5f);
+  ncclTuningInput_t input =
+      AvgRepairInput(MakeInput(), ncclDevPreMulSum, ncclFloat32, TuningBit(avgRepairPatSimple));
+  std::vector<int> simulated;
+  ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated));
+  ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+
+  ncclTuningResult_t disabledResult = EmptyResult();
+  const ncclResult_t disabledStatus = AvgRepairCompute(&input, &disabledResult);
+  const int disabledChannelCalls = channels.calls;
+  EXPECT_EQ((std::vector<int>{avgRepairPatSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclInternalError, NCCL_ALGO_UNDEF, NCCL_PROTO_UNDEF, 0), std::make_tuple(disabledStatus, disabledResult.algo, disabledResult.proto, disabledChannelCalls));
+}
+
+TEST_F(TuningMicrotest, AvgRepair_ExcludedPatDoesNotFallback) {
+  const int treeSimple = GeneralId(NCCL_ALGO_TREE, NCCL_PROTO_SIMPLE);
+  AvgRepairConfigure(comm_.get(), 1, 1, 4.5f);
+  ncclTuningInput_t input = AvgRepairInput(MakeInput(), ncclDevPreMulSum, ncclFloat32, TuningBit(treeSimple));
+  std::vector<int> simulated;
+  ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated));
+  ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+
+  ncclTuningResult_t excludedResult = EmptyResult();
+  const ncclResult_t excludedStatus = AvgRepairCompute(&input, &excludedResult);
+  const int excludedChannelCalls = channels.calls;
+  EXPECT_EQ((std::vector<int>{treeSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclInternalError, NCCL_ALGO_UNDEF, NCCL_PROTO_UNDEF, 0), std::make_tuple(excludedStatus, excludedResult.algo, excludedResult.proto, excludedChannelCalls));
+}
+
+TEST_F(TuningMicrotest, AvgRepair_NonAvgAndSymOnlyRemainInvalid) {
+  AvgRepairConfigure(comm_.get(), 1, 1, 4.5f);
+  {
+    // A rejected PAT sum is an ordinary failure.
+    ncclTuningInput_t input = AvgRepairInput(MakeInput(), ncclDevSum, ncclFloat32, TuningBit(avgRepairPatSimple));
+    std::vector<int> simulated;
+    ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated));
+    ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+    ncclTuningResult_t sumResult = EmptyResult();
+    const ncclResult_t sumStatus = AvgRepairCompute(&input, &sumResult);
+    const int sumChannelCalls = channels.calls;
+    EXPECT_EQ((std::vector<int>{avgRepairPatSimple}), simulated);
+    EXPECT_EQ(std::make_tuple(ncclInternalError, NCCL_ALGO_UNDEF, 0), std::make_tuple(sumStatus, sumResult.algo, sumChannelCalls));
+  }
+  {
+    // A symmetric-only average probe: the symmetric kernel is simulated once, rejected, and nothing falls back.
+    ncclTuningInput_t input = AvgRepairInput(MakeInput(), ncclDevPreMulSum, ncclFloat32, TuningBit(symSecond));
+    std::vector<int> simulated;
+    ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated));
+    ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+    ncclTuningResult_t symOnlyResult = EmptyResult();
+    const ncclResult_t symOnlyStatus = AvgRepairCompute(&input, &symOnlyResult);
+    const int symOnlyChannelCalls = channels.calls;
+    EXPECT_EQ((std::vector<int>{symSecond}), simulated);
+    EXPECT_EQ(std::make_tuple(ncclInternalError, ncclSymkKernelId_Count, NCCL_ALGO_UNDEF, 0), std::make_tuple(symOnlyStatus, symOnlyResult.symKernelId, symOnlyResult.algo, symOnlyChannelCalls));
+  }
+}
+
+TEST_F(TuningMicrotest, AvgRepair_ValidAlternativePreserved) {
+  const int treeSimple = GeneralId(NCCL_ALGO_TREE, NCCL_PROTO_SIMPLE);
+  AvgRepairConfigure(comm_.get(), 1, 1, 4.5f);
+  ncclTuningInput_t input = AvgRepairInput(MakeInput(), ncclDevPreMulSum, ncclFloat32,
+                                           TuningBit(treeSimple) | TuningBit(avgRepairPatSimple));
+  std::vector<int> simulated;
+  ScopedHook model(g_tuningCostModelSimModel, AvgRepairModel(simulated, treeSimple));
+  ScopedHook channels(g_tuningGetChannels, ChannelsReturning(6));
+
+  ncclTuningResult_t validResult = EmptyResult();
+  const ncclResult_t validStatus = AvgRepairCompute(&input, &validResult);
+  const int validChannelCalls = channels.calls;
+  EXPECT_EQ((std::vector<int>{treeSimple, avgRepairPatSimple}), simulated);
+  EXPECT_EQ(std::make_tuple(ncclSuccess, treeSimple, NCCL_ALGO_TREE, NCCL_PROTO_SIMPLE, 1), std::make_tuple(validStatus, validResult.id, validResult.algo, validResult.proto, validChannelCalls));
+}
+
 TEST_F(TuningMicrotest, ResultListPushesAtFrontAndFreesEveryNode) {
   ncclTuningResultList_t list{};
   ncclTuningResult_t first = EmptyResult();
