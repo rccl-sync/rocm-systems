@@ -308,6 +308,73 @@ TEST(NcclDeviceRequirementsMicrotest, GinBarrierCreateRequirement_NullCommAndSig
 
 // ncclCftBarrierCreateRequirement (src/nccl_device/cft_barrier.cc)
 
+#include <sys/wait.h>
+#include <unistd.h>
+
+// A child process makes the call, so a divide-by-zero trap fails an assertion instead of killing the suite.
+TEST(NcclDeviceRequirementsMicrotest, GinInboxA2ACreateRequirement_SingleRankTeam_ReturnsDefinedStatusWithoutCrash) {
+  struct Report {
+    ncclResult_t res;
+    int reqDiff;
+    int handleDiff;
+  };
+  int fds[2];
+  ASSERT_EQ(pipe(fds), 0);
+  const pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+  if (pid == 0) {
+    close(fds[0]);
+    ncclTeam_t peers{/*nRanks=*/1, /*rank=*/0, /*stride=*/1};
+    ncclGinInboxA2AHandle handle = poisonedHandle<ncclGinInboxA2AHandle>();
+    ncclDevResourceRequirements_t req = poisonedRequirement();
+    const ncclGinInboxA2AHandle poisonHandle = poisonedHandle<ncclGinInboxA2AHandle>();
+    const ncclDevResourceRequirements_t poisonReq = poisonedRequirement();
+    Report out;
+    out.res = ncclGinInboxA2ACreateRequirement(peers, /*nBlocks=*/2, /*size_log2=*/7, &handle, &req);
+    out.reqDiff = std::memcmp(&req, &poisonReq, sizeof(req));
+    out.handleDiff = std::memcmp(&handle, &poisonHandle, sizeof(handle));
+    const ssize_t written = write(fds[1], &out, sizeof(out));
+    _exit(written == static_cast<ssize_t>(sizeof(out)) ? 0 : 1);
+  }
+  EXPECT_EQ(close(fds[1]), 0);
+  // Sentinels: a child that dies before writing cannot pass on stale values.
+  Report report{ncclInternalError, -1, -1};
+  const ssize_t got = read(fds[0], &report, sizeof(report));
+  EXPECT_EQ(close(fds[0]), 0);
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+  const int termSignal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+  EXPECT_EQ(termSignal, 0);
+  EXPECT_EQ(got, static_cast<ssize_t>(sizeof(report)));
+  EXPECT_EQ(report.res, ncclInvalidArgument);
+  EXPECT_EQ(report.reqDiff, 0);
+  EXPECT_EQ(report.handleDiff, 0);
+}
+
+// Same settings with one peer: 2*4*(1+512) signals, 2*(128+128) buffer bytes.
+TEST(NcclDeviceRequirementsMicrotest, GinInboxA2ACreateRequirement_TwoRankTeam_KeepsExistingRequirement) {
+  ncclTeam_t peers{/*nRanks=*/2, /*rank=*/1, /*stride=*/1};
+  ncclGinInboxA2AHandle handle = poisonedHandle<ncclGinInboxA2AHandle>();
+  ncclDevResourceRequirements_t req = poisonedRequirement();
+  ASSERT_EQ(ncclGinInboxA2ACreateRequirement(peers, /*nBlocks=*/2, /*size_log2=*/7, &handle, &req), ncclSuccess);
+  EXPECT_EQ(req.ginSignalCount, 4104);
+  EXPECT_EQ(req.bufferSize, size_t{512});
+  EXPECT_EQ(handle.size_log2, 7u);
+  EXPECT_EQ(imodFast32(5u, 1u, handle.nPeers_rcp32), 0u);
+}
+
+// Same settings with seven peers: 2*4*(7+512) signals, 2*(128+128) buffer bytes.
+TEST(NcclDeviceRequirementsMicrotest, GinInboxA2ACreateRequirement_EightRankTeam_KeepsExistingRequirement) {
+  ncclTeam_t peers{/*nRanks=*/8, /*rank=*/3, /*stride=*/1};
+  ncclGinInboxA2AHandle handle = poisonedHandle<ncclGinInboxA2AHandle>();
+  ncclDevResourceRequirements_t req = poisonedRequirement();
+  ASSERT_EQ(ncclGinInboxA2ACreateRequirement(peers, /*nBlocks=*/2, /*size_log2=*/7, &handle, &req), ncclSuccess);
+  EXPECT_EQ(req.ginSignalCount, 4152);
+  EXPECT_EQ(req.bufferSize, size_t{512});
+  EXPECT_EQ(handle.size_log2, 7u);
+  EXPECT_EQ(imodFast32(10u, 7u, handle.nPeers_rcp32), 3u);
+}
+
 // bufferSize == (3*nBarriers + nBarriers*team.nRanks) * NCCL_CFT_BARRIER_GRAN (16, vs. the LSA
 // barrier's 4), so swapping the two constants fails here.
 TEST(NcclDeviceRequirementsMicrotest, CftBarrierCreateRequirement_BufferSizeFormula) {
