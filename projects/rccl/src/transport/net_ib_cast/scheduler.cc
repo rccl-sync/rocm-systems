@@ -95,12 +95,11 @@ ncclResult_t IbCastQpSchedInitParms(struct ncclIbQpSchedParms* parms) {
     goto exit;
   }
 
-  if (parms->splitData) {
-    if (rcclParamIbQpSchedWrrEnable()) {
-      parms->doWrr = true;
-      INFO(NCCL_NET | NCCL_ENV, "(IB-CAST) RCCL_IB_QP_SCHED_WRR_ENABLE set to enabled");
-    }
-  } else parms->doWrr = true;
+  parms->wrrEnable = (rcclParamIbQpSchedWrrEnable() != 0);
+  parms->doWrr = !parms->splitData || parms->wrrEnable;
+  if (parms->splitData)
+    INFO(NCCL_NET | NCCL_ENV, "(IB-CAST) RCCL_IB_QP_SCHED_WRR_ENABLE set to %s",
+         parms->wrrEnable ? "enabled" : "disabled");
 
   val = (int)rcclParamIbQpSchedResetInterval();
   if (val >= 0) {
@@ -405,6 +404,9 @@ oneQp:
       }
       qpIndex = (qpIndex + 1) % req->base->nqps;
     }
+  } else {
+    // Rotate by request so every QP collects the RTT samples WRR needs to arm.
+    qpIndex = req->id % req->base->nqps;
   }
 
 exit:
