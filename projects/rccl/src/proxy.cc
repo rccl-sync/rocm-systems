@@ -1423,6 +1423,12 @@ fail:
 
 const char* ncclProxyMsgTypeStr[] = {"Unknown", "Init", "SharedInit", "Setup",   "Connect",  "Start",     "Close",
                                      "Abort",   "Stop", "GetFd",      "QueryFd", "Register", "Deregister"};
+
+// Types read off the wire can fall outside the table; report those as "Unknown".
+static const char* proxyMsgTypeName(int type) {
+  const int nTypes = sizeof(ncclProxyMsgTypeStr) / sizeof(ncclProxyMsgTypeStr[0]);
+  return (type >= 0 && type < nTypes) ? ncclProxyMsgTypeStr[type] : ncclProxyMsgTypeStr[0];
+}
 ncclResult_t ncclProxyCallAsync(struct ncclComm* comm, struct ncclProxyConnector* proxyConn, int type, void* reqBuff,
                                 int reqSize, int respSize, void* opId) {
   struct ncclSocket* sock;
@@ -2059,7 +2065,7 @@ void* ncclProxyService(void* _args) {
             closeConn = 1;
           }
 
-          INFO(NCCL_PROXY, "Received and initiated operation=%s res=%d", ncclProxyMsgTypeStr[type], res);
+          INFO(NCCL_PROXY, "Received and initiated operation=%s res=%d", proxyMsgTypeName(type), res);
         }
 
         // Check for socket error conditions

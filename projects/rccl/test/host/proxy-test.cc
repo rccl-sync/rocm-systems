@@ -2631,6 +2631,72 @@ TEST_F(ProxyServiceLoopMicrotest, Service_KnownBug_TooManyConnectionsSkipsTeardo
   for (int fd : ours) CloseUnlessClosed(fd);
 }
 
+// Slots in rodata before and .bss after ncclProxyMsgTypeStr, so an out-of-range name read logs a known marker.
+const char* const g_nameBefore = "NameBeforeTable";
+const char* g_nameAfter;
+
+void TypeAt(const char* const* slot, int* type) {
+  intptr_t bytes = (intptr_t)slot - (intptr_t)ncclProxyMsgTypeStr;
+  ASSERT_EQ(0, bytes % (intptr_t)sizeof(char*));
+  *type = (int)(bytes / (intptr_t)sizeof(char*));
+  ASSERT_EQ(bytes / (intptr_t)sizeof(char*), (intptr_t)*type);
+}
+
+TEST_F(ProxyServiceLoopMicrotest, Service_UnknownTypePastTableEnd_DoesNotReadTypeNames) {
+  g_nameAfter = "NameAfterTable";
+  int type = 0;
+  ASSERT_NO_FATAL_FAILURE(TypeAt(&g_nameAfter, &type));
+  ASSERT_GE(type, (int)(sizeof(ncclProxyMsgTypeStr) / sizeof(ncclProxyMsgTypeStr[0])));
+  int bad = Connect();
+  int stopper = Connect();
+  Put(bad, type);
+  Put(stopper, (int)ncclProxyMsgStop);
+  ncclProxyService(&ps_);
+  EXPECT_TRUE(Closed(bad));
+  EXPECT_TRUE(ProxyLogged(NCCL_LOG_ATTN, ("Unknown command " + std::to_string(type) + " from").c_str()));
+  EXPECT_EQ(0, ProxyLogCount("operation=NameAfterTable"));
+  EXPECT_EQ(1, ProxyLogCount("Received and initiated operation=Unknown res=0"));
+}
+
+TEST_F(ProxyServiceLoopMicrotest, Service_NegativeUnknownType_DoesNotReadTypeNames) {
+  int type = 0;
+  ASSERT_NO_FATAL_FAILURE(TypeAt(&g_nameBefore, &type));
+  ASSERT_LT(type, 0);
+  int bad = Connect();
+  int stopper = Connect();
+  Put(bad, type);
+  Put(stopper, (int)ncclProxyMsgStop);
+  ncclProxyService(&ps_);
+  EXPECT_TRUE(Closed(bad));
+  EXPECT_TRUE(ProxyLogged(NCCL_LOG_ATTN, ("Unknown command " + std::to_string(type) + " from").c_str()));
+  EXPECT_EQ(0, ProxyLogCount("operation=NameBeforeTable"));
+  EXPECT_EQ(1, ProxyLogCount("operation=Unknown res=0"));
+}
+
+TEST_F(ProxyServiceLoopMicrotest, Service_KnownType_LogsNameAndCompletes) {
+  int c = Connect();
+  Init(c, {0, 1, 0, 0, 0}, &op1_);
+  Put(c, (int)ncclProxyMsgStop);
+  ncclProxyService(&ps_);
+  EXPECT_EQ(0, Response<ncclProxyInitResp>(c, &op1_).connId);
+  EXPECT_EQ(1, ProxyLogCount("Received and initiated operation=Init res=0"));
+  EXPECT_EQ(1, ProxyLogCount("Received and initiated operation=Stop res=0"));
+  EXPECT_EQ(0, ProxyLogCount("Unknown command"));
+}
+
+TEST_F(ProxyServiceLoopMicrotest, Service_UnknownType_StillWarnsAndKeepsServing) {
+  int bad = Connect();
+  int served = Connect();
+  Put(bad, (int)ncclProxyMsgStart);
+  Init(served, {0, 1, 0, 0, 0}, &op1_);
+  Put(served, (int)ncclProxyMsgStop);
+  ncclProxyService(&ps_);
+  EXPECT_TRUE(Closed(bad));
+  EXPECT_TRUE(ProxyLogged(NCCL_LOG_ATTN, ("Unknown command " + std::to_string(ncclProxyMsgStart) + " from").c_str()));
+  EXPECT_EQ(1, ProxyLogCount("Received and initiated operation=Start res=0"));
+  EXPECT_EQ(0, Response<ncclProxyInitResp>(served, &op1_).connId);
+}
+
 TEST_F(ProxyServiceLoopMicrotest, Service_StartupFailuresReturnWithoutServing) {
   for (int i = 0; i < 4; i++) {
     g_callocCalls = 0;
