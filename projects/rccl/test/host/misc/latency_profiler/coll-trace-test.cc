@@ -191,7 +191,7 @@ class CollTraceMicrotest : public ::testing::Test {
     comm_->rank = 0;
     comm_->cudaDev = 0;
     comm_->localRank = 1;
-    comm_->localRanks = 8;  // CollTrace aggregates exactly eight local ranks
+    comm_->localRanks = 8;  // Default fixture topology; individual tests also cover fewer local ranks
     comm_->localRankToRank = localRankToRank_;
     comm_->bootstrap = reinterpret_cast<void*>(0xb0);
   }
@@ -219,6 +219,173 @@ class CollTraceMicrotest : public ::testing::Test {
   std::unique_ptr<ncclComm> comm_;
   int localRankToRank_[8] = {4, 6, 8, 10, 12, 14, 16, 18};
 };
+
+TEST_F(CollTraceMicrotest, TopologyRepair_LeaderDifferentDevicePeriodic) {
+  comm_->rank = 3;
+  comm_->cudaDev = 2;
+  comm_->localRank = 0;
+  SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
+  SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
+  auto trace = std::make_unique<CollTrace>(comm_.get());
+
+  Enqueue(trace.get(), 4.0f, 1 << 18);
+  trace.reset();  // joins the worker before its state is inspected
+
+  ASSERT_EQ(g_allGathers.size(), 1u);
+  EXPECT_EQ(g_allGathers[0].rank, 0);
+  EXPECT_EQ(g_allGathers[0].mine, std::vector<float>{4.0f});
+  EXPECT_EQ(g_setDevices, std::vector<int>{2});
+  const std::vector<std::string> reports = DebugLogMatching("coll_id");
+  const size_t periodic = DebugLogMatching("stats size = 1, checkInterval = 1").size();
+  const std::vector<std::string> expected = {
+    "coll_id 0, percent 25, min_latency_us 4000.000000, max_latency_us 5000.000000, op_name AllReduce, "
+    "data_type ncclFloat32, count 262144, message_size_MB 1.000000, comm_hash 2748"};
+  EXPECT_EQ(std::make_pair(reports, periodic), std::make_pair(expected, size_t{1}));
+}
+
+TEST_F(CollTraceMicrotest, TopologyRepair_LeaderDifferentDeviceShutdown) {
+  comm_->rank = 5;
+  comm_->cudaDev = 3;
+  comm_->localRank = 0;
+  SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
+  SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 5);
+  auto trace = std::make_unique<CollTrace>(comm_.get());
+
+  Enqueue(trace.get(), 4.0f, 1 << 18);
+  Enqueue(trace.get(), 10.0f, 1 << 18);
+  trace.reset();
+
+  ASSERT_EQ(g_allGathers.size(), 2u);
+  EXPECT_EQ(g_allGathers[0].mine, std::vector<float>{4.0f});
+  EXPECT_EQ(g_allGathers[1].mine, std::vector<float>{10.0f});
+  EXPECT_EQ(g_setDevices, std::vector<int>{3});
+  const std::vector<std::string> reports = DebugLogMatching("coll_id");
+  const size_t shutdown = DebugLogMatching("stats size = 2, checkInterval = 0").size();
+  const size_t periodic = DebugLogMatching("checkInterval = 1").size();
+  const std::vector<std::string> expected = {
+    "coll_id 0, percent 25, min_latency_us 4000.000000, max_latency_us 5000.000000, op_name AllReduce, "
+    "data_type ncclFloat32, count 262144, message_size_MB 1.000000, comm_hash 2748",
+    "coll_id 1, percent 100, min_latency_us 5000.000000, max_latency_us 10000.000000, op_name AllReduce, "
+    "data_type ncclFloat32, count 262144, message_size_MB 1.000000, comm_hash 2748"};
+  EXPECT_EQ(std::make_tuple(reports, shutdown, periodic), std::make_tuple(expected, size_t{1}, size_t{0}));
+}
+
+TEST_F(CollTraceMicrotest, TopologyRepair_OneAndTwoLocalRanks) {
+  comm_->rank = 6;
+  comm_->localRank = 0;
+  SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
+  SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
+  for (int localRanks : {1, 2}) {
+    comm_->localRanks = localRanks;
+    auto trace = std::make_unique<CollTrace>(comm_.get());
+    Enqueue(trace.get(), 4.0f, 1 << 18);
+    trace.reset();
+  }
+
+  ASSERT_EQ(g_allGathers.size(), 2u);
+  EXPECT_EQ(g_allGathers[0].nranks, 1);
+  EXPECT_EQ(g_allGathers[1].nranks, 2);
+  EXPECT_EQ(g_allGathers[0].size, (int)sizeof(float));
+  EXPECT_EQ(g_allGathers[1].mine, std::vector<float>{4.0f});
+  const std::vector<std::string> reports = DebugLogMatching("coll_id");
+  const size_t errors = DebugLogMatching("Aggregating error").size();
+  const std::vector<std::string> expected = {
+    "coll_id 0, percent 0, min_latency_us 4000.000000, max_latency_us 4000.000000, op_name AllReduce, "
+    "data_type ncclFloat32, count 262144, message_size_MB 1.000000, comm_hash 2748",
+    "coll_id 0, percent 25, min_latency_us 4000.000000, max_latency_us 5000.000000, op_name AllReduce, "
+    "data_type ncclFloat32, count 262144, message_size_MB 1.000000, comm_hash 2748"};
+  EXPECT_EQ(std::make_pair(reports, errors), std::make_pair(expected, size_t{0}));
+}
+
+TEST_F(CollTraceMicrotest, TopologyRepair_FollowerDeviceZeroDoesNotReport) {
+  comm_->rank = 0;
+  comm_->cudaDev = 0;
+  comm_->localRank = 3;
+  SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
+  SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
+  auto trace = std::make_unique<CollTrace>(comm_.get());
+
+  Enqueue(trace.get(), 4.0f);
+  trace.reset();
+
+  ASSERT_EQ(g_allGathers.size(), 1u);
+  EXPECT_EQ(g_allGathers[0].rank, 3);
+  EXPECT_EQ(g_allGathers[0].mine, std::vector<float>{4.0f});
+  const size_t reportLines = DebugLogMatching("coll_id").size();
+  const size_t reportPasses = DebugLogMatching("seconds passed since last report").size();
+  EXPECT_EQ(std::make_pair(reportLines, reportPasses), std::make_pair(size_t{0}, size_t{0}));
+}
+
+TEST_F(CollTraceMicrotest, TopologyRepair_EightRanksUnchanged) {
+  comm_->localRank = 0;
+  SetParam("NCCL_COLLTRACE_RECORD_MAX", 2);
+  SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
+  auto trace = std::make_unique<CollTrace>(comm_.get());
+
+  Enqueue(trace.get(), 2.5f, 1 << 18);
+  Enqueue(trace.get(), 20.0f, 1 << 18);
+  trace.reset();
+
+  ASSERT_EQ(g_allGathers.size(), 1u);
+  EXPECT_EQ(g_allGathers[0].nranks, 8);
+  EXPECT_EQ(g_allGathers[0].size, (int)(2 * sizeof(float)));
+  EXPECT_EQ(g_allGathers[0].mine, (std::vector<float>{2.5f, 20.0f}));
+  const std::vector<std::string> expected = {
+    "coll_id 0, percent 100, min_latency_us 2500.000000, max_latency_us 5000.000000, op_name AllReduce, "
+    "data_type ncclFloat32, count 262144, message_size_MB 1.000000, comm_hash 2748",
+    "coll_id 1, percent 300, min_latency_us 5000.000000, max_latency_us 20000.000000, op_name AllReduce, "
+    "data_type ncclFloat32, count 262144, message_size_MB 1.000000, comm_hash 2748"};
+  EXPECT_EQ(DebugLogMatching("coll_id"), expected);
+}
+
+TEST_F(CollTraceMicrotest, TopologyRepair_AllRanksContribute) {
+  SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
+  for (int localRank = 0; localRank < 8; ++localRank) {
+    comm_->localRank = localRank;
+    comm_->rank = localRankToRank_[localRank];
+    auto trace = std::make_unique<CollTrace>(comm_.get());
+    Enqueue(trace.get(), 1.0f + localRank);
+    trace.reset();
+  }
+
+  ASSERT_EQ(g_allGathers.size(), 8u);
+  std::vector<int> ranks;
+  std::vector<float> slices;
+  for (const auto& call : g_allGathers) {
+    EXPECT_EQ(call.ranks, localRankToRank_);
+    EXPECT_EQ(call.nranks, 8);
+    ranks.push_back(call.rank);
+    slices.insert(slices.end(), call.mine.begin(), call.mine.end());
+  }
+  EXPECT_EQ(std::make_pair(ranks, slices), std::make_pair(std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}, std::vector<float>{1, 2, 3, 4, 5, 6, 7, 8}));
+}
+
+TEST_F(CollTraceMicrotest, TopologyRepair_DisabledProfilerRemainsOff) {
+  comm_->localRank = 0;
+  comm_->localRanks = 2;
+  comm_->cudaDev = 1;
+  SetMicroEnv("RCCL_LATENCY_PROFILER", "0");
+
+  ASSERT_EQ(collTraceInit(comm_.get()), ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(comm_->ctrace, g_setDevices.size(), g_eventCreates, DebugLogMatching("Destroy").size()), std::make_tuple(static_cast<CollTrace*>(nullptr), size_t{0}, 0, size_t{0}));
+}
+
+TEST_F(CollTraceMicrotest, TopologyRepair_WorkerUsesAssignedDevice) {
+  comm_->rank = 6;
+  comm_->cudaDev = 5;
+  comm_->localRank = 0;
+  comm_->localRanks = 2;
+  SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
+  auto trace = std::make_unique<CollTrace>(comm_.get());
+
+  Enqueue(trace.get(), 3.0f);
+  trace.reset();
+
+  ASSERT_EQ(g_allGathers.size(), 1u);
+  EXPECT_EQ(g_allGathers[0].nranks, 2);
+  EXPECT_EQ(g_setDevices, std::vector<int>{5});
+}
 
 TEST_F(CollTraceMicrotest, Utils_SizeMbScalesByElementWidth) {
   const int n = 1 << 20;
@@ -422,7 +589,8 @@ TEST_F(CollTraceMicrotest, Trace_KnownBug_EventCreateFailureIsOnlyLogged) {
   EXPECT_TRUE(DebugLogged(NCCL_LOG_INFO, "Cuda failure 'fake hip error'"));
 }
 
-TEST_F(CollTraceMicrotest, Trace_RingBoundaryAllGathersAndReports) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderRingBoundary) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 2);
   SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
   auto trace = std::make_unique<CollTrace>(comm_.get());
@@ -433,7 +601,7 @@ TEST_F(CollTraceMicrotest, Trace_RingBoundaryAllGathersAndReports) {
 
   ASSERT_EQ(g_allGathers.size(), 1u);
   EXPECT_EQ(g_allGathers[0].ranks, localRankToRank_);
-  EXPECT_EQ(g_allGathers[0].rank, 1);
+  EXPECT_EQ(g_allGathers[0].rank, 0);
   EXPECT_EQ(g_allGathers[0].nranks, 8);
   EXPECT_EQ(g_allGathers[0].size, (int)(2 * sizeof(float)));
   EXPECT_EQ(g_allGathers[0].mine, (std::vector<float>{2.0f, 10.0f}));
@@ -446,7 +614,8 @@ TEST_F(CollTraceMicrotest, Trace_RingBoundaryAllGathersAndReports) {
     << lines[1];
 }
 
-TEST_F(CollTraceMicrotest, Trace_RingBufferKeepsTheLastRecordMaxCollectives) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderRetainsRingWindow) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 2);
   SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
   auto trace = std::make_unique<CollTrace>(comm_.get());
@@ -462,8 +631,9 @@ TEST_F(CollTraceMicrotest, Trace_RingBufferKeepsTheLastRecordMaxCollectives) {
   EXPECT_EQ(lines[3].find("coll_id 3,"), 0u);
 }
 
-// Gated on the worker's CUDA device, not on the rank. Pins AICOMRCCL-2958; a fix flips this pin.
-TEST_F(CollTraceMicrotest, Trace_KnownBug_OnlyDeviceZeroAggregates) {
+// Reporting follows the communicator topology, not GPU numbering.
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderReportsOnDeviceOne) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
   comm_->cudaDev = 1;
@@ -473,13 +643,18 @@ TEST_F(CollTraceMicrotest, Trace_KnownBug_OnlyDeviceZeroAggregates) {
   trace.reset();
 
   EXPECT_EQ(g_allGathers.size(), 1u);
-  EXPECT_TRUE(DebugLogMatching("coll_id").empty());
+  EXPECT_EQ(DebugLogMatching("coll_id").size(), 1u);
 }
 
-TEST_F(CollTraceMicrotest, Trace_StatsWaitForTheIntervalOrDumpSize) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderWaitsForReportThreshold) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 3);
   auto trace = std::make_unique<CollTrace>(comm_.get());
+  // Release a blocked worker before tracer destruction, including fatal assertions.
+  struct ReleaseQueries {
+    ~ReleaseQueries() { HoldQueries(false); }
+  } releaseQueries;
 
   Enqueue(trace.get(), 2.0f);
   Enqueue(trace.get(), 2.0f);
@@ -496,7 +671,8 @@ TEST_F(CollTraceMicrotest, Trace_StatsWaitForTheIntervalOrDumpSize) {
   EXPECT_EQ(DebugLogMatching("coll_id").size(), 3u);
 }
 
-TEST_F(CollTraceMicrotest, Trace_ZeroIntervalReportsEveryAggregation) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderZeroIntervalReports) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   SetParam("NCCL_COLLTRACE_DUMP_INTERVAL_SEC", 0);
   auto trace = std::make_unique<CollTrace>(comm_.get());
@@ -506,21 +682,23 @@ TEST_F(CollTraceMicrotest, Trace_ZeroIntervalReportsEveryAggregation) {
   trace.reset();
 }
 
-TEST_F(CollTraceMicrotest, Trace_DestroyReportsWhatIsLeftOnRankZeroOnly) {
+TEST_F(CollTraceMicrotest, Trace_DestroyReportsOnLocalLeaderOnly) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   auto trace = std::make_unique<CollTrace>(comm_.get());
   Enqueue(trace.get(), 2.0f);
   trace.reset();
   EXPECT_EQ(DebugLogMatching("coll_id").size(), 1u);
 
-  comm_->rank = 1;
+  comm_->localRank = 1;
   trace = std::make_unique<CollTrace>(comm_.get());
   Enqueue(trace.get(), 2.0f);
   trace.reset();
   EXPECT_EQ(DebugLogMatching("coll_id").size(), 1u);
 }
 
-TEST_F(CollTraceMicrotest, Trace_ZeroDumpSizeDropsEveryAggregation) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderZeroDumpDropsEntries) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 0);
   auto trace = std::make_unique<CollTrace>(comm_.get());
@@ -533,8 +711,10 @@ TEST_F(CollTraceMicrotest, Trace_ZeroDumpSizeDropsEveryAggregation) {
   EXPECT_FALSE(DebugLogMatching("seconds passed since last report, stats size = 0").empty());
 }
 
-TEST_F(CollTraceMicrotest, Trace_AllGatherFailureSkipsTheAggregation) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderAllGatherFailureSkipsAggregation) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
+  SetParam("NCCL_COLLTRACE_MAX_DUMP_SIZE", 1);
   g_allGatherResult = ncclSystemError;
   auto trace = std::make_unique<CollTrace>(comm_.get());
 
@@ -545,7 +725,8 @@ TEST_F(CollTraceMicrotest, Trace_AllGatherFailureSkipsTheAggregation) {
   EXPECT_TRUE(DebugLogMatching("coll_id").empty());
 }
 
-TEST_F(CollTraceMicrotest, Trace_AggregationErrorIsLogged) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderLogsAggregationErrors) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   g_peerLatency = 0;
   auto trace = std::make_unique<CollTrace>(comm_.get());
@@ -556,9 +737,9 @@ TEST_F(CollTraceMicrotest, Trace_AggregationErrorIsLogged) {
   EXPECT_TRUE(DebugLogged(NCCL_LOG_WARN, "Aggregating error: CollTrace: latency value cannot be zero"));
 }
 
-// Aggregation reads eight ranks' slices, so the unfilled ones count as a failed all-gather. Pins AICOMRCCL-2968; a
-// fix flips this pin.
-TEST_F(CollTraceMicrotest, Trace_KnownBug_FewerThanEightLocalRanksReportNothing) {
+// Reporting follows the communicator topology, not GPU numbering.
+TEST_F(CollTraceMicrotest, Trace_TwoLocalRanksReport) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   comm_->localRanks = 2;
   auto trace = std::make_unique<CollTrace>(comm_.get());
@@ -568,11 +749,12 @@ TEST_F(CollTraceMicrotest, Trace_KnownBug_FewerThanEightLocalRanksReportNothing)
 
   ASSERT_EQ(g_allGathers.size(), 1u);
   EXPECT_EQ(g_allGathers[0].nranks, 2);
-  EXPECT_TRUE(DebugLogged(NCCL_LOG_WARN, "Aggregating error: CollTrace: latency value cannot be zero"));
-  EXPECT_TRUE(DebugLogMatching("coll_id").empty());
+  EXPECT_FALSE(DebugLogged(NCCL_LOG_WARN, "Aggregating error: CollTrace: latency value cannot be zero"));
+  EXPECT_EQ(DebugLogMatching("coll_id").size(), 1u);
 }
 
-TEST_F(CollTraceMicrotest, Trace_ReportErrorAtDestroyIsLogged) {
+TEST_F(CollTraceMicrotest, Trace_LocalLeaderLogsShutdownErrors) {
+  comm_->localRank = 0;
   SetParam("NCCL_COLLTRACE_RECORD_MAX", 1);
   auto trace = std::make_unique<CollTrace>(comm_.get());
 
