@@ -1,0 +1,79 @@
+name: UpShift topology build
+on:
+  push:
+    branches: ['users/rccl-sync/upshift/**/candidate']
+    paths: ['.github/workflows/rccl-topology-build.yml', 'projects/rccl/**']
+permissions:
+  contents: read
+jobs:
+  topology:
+    name: Build topology explorer
+    if: github.repository == 'rccl-sync/rocm-systems'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out exact commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: rccl-sync/rocm-systems
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            projects/rccl
+            .github/workflows
+      - name: Build and smoke test
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$RUN_ATTEMPT" = 1
+          mkdir -m 700 topology-evidence
+          tools=$(mktemp -d "$RUNNER_TEMP/topology-tools.XXXXXX")
+          wheel=cmake-3.31.6-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+          curl --fail --silent --show-error --proto '=https' --max-time 60 --max-filesize 27800904 \
+            "https://files.pythonhosted.org/packages/59/e8/096984b89133681533650b9078c5ed1c5c9b534e869b5487f22d4de1935c/$wheel" -o "$tools/$wheel"
+          echo "1c8b05df0602365da91ee6a3336fe57525b137706c4ab5675498f662ae1dbcec  $tools/$wheel" | sha256sum -c -
+          unzip -q "$tools/$wheel" 'cmake/data/*' -d "$tools"
+          timeout -k 5 180 docker pull 'rocm/dev-ubuntu-24.04@sha256:ee3f9aaaadb53c865cc06c8b570e201179191e56f5ed366d365e16581533c6e8'
+          docker run --rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --user "$(id -u):$(id -g)" --cpus=2 --memory=6g --pids-limit=256 --tmpfs /tmp:rw,exec,size=1g \
+            --mount "type=bind,src=$PWD/projects/rccl,dst=/work/projects/rccl" \
+            --mount "type=bind,src=$PWD/topology-evidence,dst=/evidence" \
+            --mount "type=bind,src=$tools/cmake/data,dst=/tools/cmake,readonly" \
+            --workdir /work --env HOME=/tmp --env PATH=/tools/cmake/bin:/opt/rocm/bin:/opt/rocm/llvm/bin:/usr/bin:/bin \
+            --env LD_LIBRARY_PATH=/opt/rocm/lib 'rocm/dev-ubuntu-24.04@sha256:ee3f9aaaadb53c865cc06c8b570e201179191e56f5ed366d365e16581533c6e8' /bin/bash -eu -c '
+              timeout -k 10 480 make -C projects/rccl/tools/topo_expl -j1 ROCM_PATH=/opt/rocm "HIPCC=/opt/rocm/bin/hipcc --offload-arch=gfx942" > /evidence/build.log 2>&1
+              timeout -k 5 30 projects/rccl/tools/topo_expl/topo_expl --help > /evidence/help.log 2>&1
+            '
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          def checksum(path):
+              return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+          evidence = {
+              'version': 1, 'target': 'topology-explorer',
+              'head_sha': os.environ['EXPECTED_HEAD'],
+              'run_id': int(os.environ['RUN_ID']), 'run_attempt': int(os.environ['RUN_ATTEMPT']),
+              'workflow_sha256': checksum('.github/workflows/rccl-topology-build.yml'),
+              'source_tree': subprocess.check_output(['git', 'rev-parse', 'HEAD:projects/rccl'], text=True).strip(),
+              'image': 'rocm/dev-ubuntu-24.04@sha256:ee3f9aaaadb53c865cc06c8b570e201179191e56f5ed366d365e16581533c6e8', 'build_exit': 0, 'help_exit': 0,
+              'binary_sha256': checksum('projects/rccl/tools/topo_expl/topo_expl'),
+              'build_log_sha256': checksum('topology-evidence/build.log'),
+              'help_log_sha256': checksum('topology-evidence/help.log'),
+          }
+          pathlib.Path('topology-evidence/receipt.json').write_text(json.dumps(evidence, sort_keys=True) + '\n')
+          PY
+      - name: Upload build evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: topology-build-evidence
+          path: topology-evidence/
+          if-no-files-found: error
+          retention-days: 7
