@@ -283,17 +283,16 @@ TEST_F(NetIbCastRegMicrotest, RegMr_RegistrationFails_FreesTheHandleAndReturnsTh
   EXPECT_EQ(Cache().population, 0);
 }
 
-// Deregistering moves the last slot into the hole, so the cache is no longer sorted and the
-// lookup's early exit misses a cached range. Pins AICOMRCCL-3092; a fix flips this pin.
-TEST_F(NetIbCastRegMicrotest, DeregMr_KnownBug_CacheLosesItsOrderAndRegistersTwice) {
+// Releasing one range must preserve cache hits for live ranges.
+TEST_F(NetIbCastRegMicrotest, DeregMr_ReleasedRangePreservesSurvivorCacheHit) {
   void *low = nullptr, *mid = nullptr, *high = nullptr, *again = nullptr;
   ASSERT_EQ(IbCastRegMr(send_.get(), buf_, 8, NCCL_PTR_HOST, &low), ncclSuccess);
   ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 2 * pageSize_, 8, NCCL_PTR_HOST, &mid), ncclSuccess);
   ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 4 * pageSize_, 8, NCCL_PTR_HOST, &high), ncclSuccess);
   ASSERT_EQ(IbCastDeregMr(send_.get(), low), ncclSuccess);
   ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 2 * pageSize_, 8, NCCL_PTR_HOST, &again), ncclSuccess);
-  EXPECT_EQ(calls_.size(), 4u);
-  EXPECT_NE(MrOf(again), MrOf(mid));
+  EXPECT_EQ(calls_.size(), 3u);
+  EXPECT_EQ(MrOf(again), MrOf(mid));
   for (void* h : {mid, high, again}) EXPECT_EQ(IbCastDeregMr(send_.get(), h), ncclSuccess);
 }
 
@@ -339,6 +338,107 @@ TEST_F(NetIbCastRegMicrotest, DeregMr_VerbsDeregFails_ReturnsTheError) {
   EXPECT_EQ(IbCastDeregMr(send_.get(), mhandle), ncclSystemError);
   EXPECT_EQ(Cache().population, 0);
   free(mhandle);  // the failed deregistration returns before releasing the handle
+}
+
+
+// Registers four one-page ranges two pages apart, so the cache holds them in address order.
+void RegisterFourCastRanges(void* comm, char* buf, size_t page, void* (&handles)[4]) {
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(IbCastRegMr(comm, buf + 2 * i * page, 8, NCCL_PTR_HOST, &handles[i]), ncclSuccess);
+  }
+}
+
+TEST_F(NetIbCastRegMicrotest, CacheRepair_RemoveFirstReusesSurvivors) {
+  ASSERT_NE(buf_, nullptr);
+  int deregs = 0;
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](struct ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  void* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourCastRanges(send_.get(), buf_, pageSize_, handles));
+  ASSERT_EQ(IbCastDeregMr(send_.get(), handles[0]), ncclSuccess);
+  void *secondAgainAfterFirst = nullptr, *thirdAgainAfterFirst = nullptr;
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 2 * pageSize_, 8, NCCL_PTR_HOST, &secondAgainAfterFirst), ncclSuccess);
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 4 * pageSize_, 8, NCCL_PTR_HOST, &thirdAgainAfterFirst), ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(calls_.size(), deregs, MrOf(secondAgainAfterFirst), MrOf(thirdAgainAfterFirst), Cache().population, Cache().slots[0].refs, Cache().slots[1].refs), std::make_tuple(size_t{4}, 1, MrOf(handles[1]), MrOf(handles[2]), 3, 2, 2));
+
+  for (void* h : {handles[1], handles[2], handles[3], secondAgainAfterFirst, thirdAgainAfterFirst})
+    EXPECT_EQ(IbCastDeregMr(send_.get(), h), ncclSuccess);
+  EXPECT_EQ(Cache().population, 0);
+  EXPECT_EQ(Cache().slots, nullptr);
+  EXPECT_EQ(static_cast<size_t>(deregs), calls_.size());
+}
+
+TEST_F(NetIbCastRegMicrotest, CacheRepair_RemoveMiddleReusesSurvivors) {
+  ASSERT_NE(buf_, nullptr);
+  int deregs = 0;
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](struct ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  void* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourCastRanges(send_.get(), buf_, pageSize_, handles));
+  ASSERT_EQ(IbCastDeregMr(send_.get(), handles[1]), ncclSuccess);
+  void *thirdAgainAfterMiddle = nullptr, *lastAgainAfterMiddle = nullptr;
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 4 * pageSize_, 8, NCCL_PTR_HOST, &thirdAgainAfterMiddle), ncclSuccess);
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 6 * pageSize_, 8, NCCL_PTR_HOST, &lastAgainAfterMiddle), ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(calls_.size(), deregs, MrOf(thirdAgainAfterMiddle), MrOf(lastAgainAfterMiddle), Cache().population, Cache().slots[1].refs, Cache().slots[2].refs), std::make_tuple(size_t{4}, 1, MrOf(handles[2]), MrOf(handles[3]), 3, 2, 2));
+
+  for (void* h : {handles[0], handles[2], handles[3], thirdAgainAfterMiddle, lastAgainAfterMiddle})
+    EXPECT_EQ(IbCastDeregMr(send_.get(), h), ncclSuccess);
+  EXPECT_EQ(Cache().population, 0);
+  EXPECT_EQ(Cache().slots, nullptr);
+  EXPECT_EQ(static_cast<size_t>(deregs), calls_.size());
+}
+
+TEST_F(NetIbCastRegMicrotest, CacheRepair_RemoveLastPreservesSurvivors) {
+  ASSERT_NE(buf_, nullptr);
+  int deregs = 0;
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](struct ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  void* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourCastRanges(send_.get(), buf_, pageSize_, handles));
+  ASSERT_EQ(IbCastDeregMr(send_.get(), handles[3]), ncclSuccess);
+  void *secondAgainAfterLast = nullptr, *thirdAgainAfterLast = nullptr;
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 2 * pageSize_, 8, NCCL_PTR_HOST, &secondAgainAfterLast), ncclSuccess);
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 4 * pageSize_, 8, NCCL_PTR_HOST, &thirdAgainAfterLast), ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(calls_.size(), deregs, MrOf(secondAgainAfterLast), MrOf(thirdAgainAfterLast), Cache().population, Cache().slots[1].refs, Cache().slots[2].refs), std::make_tuple(size_t{4}, 1, MrOf(handles[1]), MrOf(handles[2]), 3, 2, 2));
+
+  for (void* h : {handles[0], handles[1], handles[2], secondAgainAfterLast, thirdAgainAfterLast})
+    EXPECT_EQ(IbCastDeregMr(send_.get(), h), ncclSuccess);
+  EXPECT_EQ(Cache().population, 0);
+  EXPECT_EQ(Cache().slots, nullptr);
+  EXPECT_EQ(static_cast<size_t>(deregs), calls_.size());
+}
+
+TEST_F(NetIbCastRegMicrotest, CacheRepair_ReferenceReleasePreservesLiveMr) {
+  ASSERT_NE(buf_, nullptr);
+  int deregs = 0;
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](struct ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  void* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourCastRanges(send_.get(), buf_, pageSize_, handles));
+  void *castSharedSecond = nullptr, *castThirdWhileSecondLive = nullptr;
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 2 * pageSize_, 8, NCCL_PTR_HOST, &castSharedSecond), ncclSuccess);
+  ibv_mr* castSharedMr = MrOf(castSharedSecond);
+  ASSERT_EQ(IbCastDeregMr(send_.get(), castSharedSecond), ncclSuccess);
+  ASSERT_EQ(IbCastRegMr(send_.get(), buf_ + 4 * pageSize_, 8, NCCL_PTR_HOST, &castThirdWhileSecondLive), ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(calls_.size(), deregs, castSharedMr, MrOf(castThirdWhileSecondLive), Cache().population, Cache().slots[1].mr, Cache().slots[1].refs, Cache().slots[2].refs), std::make_tuple(size_t{4}, 0, MrOf(handles[1]), MrOf(handles[2]), 4, MrOf(handles[1]), 1, 2));
+
+  for (void* h : {handles[0], handles[1], handles[2], handles[3], castThirdWhileSecondLive})
+    EXPECT_EQ(IbCastDeregMr(send_.get(), h), ncclSuccess);
+  EXPECT_EQ(Cache().population, 0);
+  EXPECT_EQ(Cache().slots, nullptr);
+  EXPECT_EQ(static_cast<size_t>(deregs), calls_.size());
 }
 
 }  // namespace
