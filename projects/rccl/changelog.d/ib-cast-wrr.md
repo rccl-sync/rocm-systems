@@ -1,0 +1,3 @@
+- IB-CAST: `RCCL_IB_QP_SCHED_WRR_ENABLE=0` now disables weighted QP selection in split-data mode.
+- IB-CAST: while weighted selection is disabled or not yet initialized, small single-QP sends rotate across QPs by request ID instead of staying on one QP. Weighted tokens and the weighted cursor are not consumed in this mode.
+- Unchanged: initialized weighted selection, the split-data size threshold, scheduler-off QP counts, non-split defaults and single-QP connections.

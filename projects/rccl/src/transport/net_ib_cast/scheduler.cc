@@ -97,10 +97,10 @@ ncclResult_t IbCastQpSchedInitParms(struct ncclIbQpSchedParms* parms) {
   }
 
   if (parms->splitData) {
-    if (rcclParamIbQpSchedWrrEnable()) {
-      parms->doWrr = true;
-      INFO(NCCL_NET | NCCL_ENV, "(IB-CAST) RCCL_IB_QP_SCHED_WRR_ENABLE set to enabled");
-    }
+    parms->wrrEnable = (rcclParamIbQpSchedWrrEnable() != 0);
+    parms->doWrr = parms->wrrEnable;
+    INFO(NCCL_NET | NCCL_ENV, "(IB-CAST) RCCL_IB_QP_SCHED_WRR_ENABLE set to %s",
+         parms->wrrEnable ? "enabled" : "disabled");
   } else parms->doWrr = true;
 
   val = (int)rcclParamIbQpSchedResetInterval();
@@ -408,6 +408,9 @@ oneQp:
       }
       qpIndex = (qpIndex + 1) % req->base->nqps;
     }
+  } else {
+    // WRR off or not yet armed: rotate by request id without spending tokens.
+    qpIndex = req->id % req->base->nqps;
   }
 
 exit:
