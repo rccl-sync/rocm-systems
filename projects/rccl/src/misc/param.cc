@@ -86,18 +86,27 @@ static void ncclGetCachePolicy(char const* env, int8_t* noCache) {
   *noCache = ncclParamIsCacheDisabled(env) ? /*noCache*/ 1 : /*cache*/ 0;
 }
 
-int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int64_t* cache, int8_t* noCache) {
+// Loads env, or alias (when non-null) if env is unset or empty. Either name in NCCL_NO_CACHE disables caching.
+static int64_t ncclLoadParamImpl(char const* env, char const* alias, int64_t deftVal, int64_t uninitialized,
+                                 int64_t* cache, int8_t* noCache) {
   static std::mutex mutex;
   std::lock_guard<std::mutex> lock(mutex);
 
   // noCache is only load/stored within the mutex, no need for atomic
-  if (*noCache == /*uninitialized*/ -1) ncclGetCachePolicy(env, noCache);
+  if (*noCache == /*uninitialized*/ -1) {
+    ncclGetCachePolicy(env, noCache);
+    if (alias && *noCache == /*cache*/ 0) ncclGetCachePolicy(alias, noCache);
+  }
 
   if (COMPILER_ATOMIC_LOAD(cache, std::memory_order_relaxed) != uninitialized)
     return COMPILER_ATOMIC_LOAD(cache, std::memory_order_relaxed);
 
-  // Read the environment variable
+  // Read the environment variable, falling back to the alias when it is unset or empty
   const char* str = ncclGetEnv(env);
+  if (alias && (str == nullptr || strlen(str) == 0)) {
+    env = alias;
+    str = ncclGetEnv(env);
+  }
   int64_t value = deftVal;
 
   if (str && strlen(str) > 0) {
@@ -115,6 +124,15 @@ int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, i
 
   if (*noCache == /*cache*/ 0) COMPILER_ATOMIC_STORE(cache, value, std::memory_order_relaxed);
   return value;
+}
+
+int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int64_t* cache, int8_t* noCache) {
+  return ncclLoadParamImpl(env, nullptr, deftVal, uninitialized, cache, noCache);
+}
+
+int64_t ncclLoadParamAlias(char const* env, char const* alias, int64_t deftVal, int64_t uninitialized, int64_t* cache,
+                           int8_t* noCache) {
+  return ncclLoadParamImpl(env, alias, deftVal, uninitialized, cache, noCache);
 }
 
 const char* ncclGetEnv(const char* name) {
