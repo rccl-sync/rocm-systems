@@ -1,0 +1,1 @@
+- Kernel config discovery (`ncclKernelConfigReadFirstAvailable`) now skips empty config files. It returns the first readable, nonempty config and its path, or false when no usable config exists. An empty early config file no longer causes RCCL to misreport missing DMA-BUF kernel support. The plain-file reader still accepts empty files.

@@ -90,7 +90,8 @@ bool ncclKernelConfigReadFirstAvailable(std::string* content, char* pathOut, siz
       readOk = ncclKernelConfigReadFile(resolvedPath, content);
     }
 
-    if (!readOk) continue;
+    // An empty file is readable but holds no options; keep searching.
+    if (!readOk || content->empty()) continue;
 
     if (pathOut != NULL && pathOutLen > 0) {
       snprintf(pathOut, pathOutLen, "%s", resolvedPath);
