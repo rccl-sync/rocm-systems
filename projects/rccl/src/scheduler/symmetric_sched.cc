@@ -316,6 +316,8 @@ ncclResult_t ncclMakeSymmetricTaskList(struct ncclComm* comm, struct ncclTaskCol
           } else {
             *remainTasksHead = remainTasksTail = task;
           }
+          // Drop the bucket link: a later batch may still put that task on the symmetric queue.
+          task->next = nullptr;
           planner->nTasksColl++;
           task = next;
           if (isSymLast) break;
