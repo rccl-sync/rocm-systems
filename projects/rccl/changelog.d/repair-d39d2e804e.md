@@ -1,0 +1,3 @@
+- Topology XML files now accept horizontal tabs between element attributes. A tab, or any mix of tabs and spaces, separates attributes the same way as an equally long run of spaces.
+- Previously a tab right after an attribute value caused an "expected >" parse error. A tab after a space was read into the next attribute name, so that attribute was silently lost.
+- Newlines between attributes are still rejected.
