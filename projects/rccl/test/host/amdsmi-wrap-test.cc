@@ -831,13 +831,13 @@ TEST_F(AmdsmiWrapMicrotest, IndexByPciBusId_LibPassesTheBdfFieldsAndReturnsTheHi
   EXPECT_EQ(g_smi.lastBdf.domain_number, 0x2au);
 }
 
-// `(busid & 0xff) >> 4` keeps only the device number's low hex digit (0x1b becomes 0x0b); a fix flips this pin.
-TEST_F(AmdsmiWrapMicrotest, IndexByPciBusId_KnownBug_LibDropsDeviceHighDigit) {
+// Preserve all five PCI device bits.
+TEST_F(AmdsmiWrapMicrotest, IndexByPciBusId_LibPreservesDeviceHighDigit) {
   InitFor(/*lib=*/true);
   g_smi.fromBdfStatus = AMDSMI_STATUS_NOT_FOUND;
   uint32_t idx = 0;
   EXPECT_EQ(amd_smi_getDeviceIndexByPciBusId("002a:c3:1b.3", &idx), ncclInternalError);
-  EXPECT_EQ(g_smi.lastBdf.device_number, 0x0bu);
+  EXPECT_EQ(g_smi.lastBdf.device_number, 0x1bu);
   EXPECT_EQ(g_smi.lastBdf.bus_number, 0xc3u);
 }
 
@@ -1372,4 +1372,30 @@ TEST_F(AmdsmiWrapMicrotest, TelemIdToString_LegacyFormBeforeMajor27) {
   EXPECT_STREQ(amd_smi_fabricTelemIdToString(5), "LEGACY_NAME");
   g_legacyTelemName = nullptr;
   EXPECT_STREQ(amd_smi_fabricTelemIdToString(5), "UNKNOWN");
+}
+
+// Device 0x10 has a zero low digit, so only its high digit distinguishes it from device 0.
+TEST_F(AmdsmiWrapMicrotest, IndexByPciBusId_LibDeviceAt16) {
+  InitFor(/*lib=*/true);
+  g_smi.fromBdfStatus = AMDSMI_STATUS_NOT_FOUND;
+  uint32_t idx = 0;
+  amd_smi_getDeviceIndexByPciBusId("0000:c3:10.0", &idx);
+  EXPECT_EQ(g_smi.lastBdf.device_number, 0x10u);
+}
+
+// Device 0x0f, the last one with a zero high digit, resolves to its GPU.
+TEST_F(AmdsmiWrapMicrotest, IndexByPciBusId_LibDeviceAt15) {
+  InitFor(/*lib=*/true);
+  FakeProc gpu;
+  gpu.hipId = 9;
+  g_smi.sockets = {{gpu}};
+  amdsmi_bdf_t bdf{};
+  bdf.function_number = 0;
+  bdf.device_number = 0x0f;
+  bdf.bus_number = 0xc3;
+  bdf.domain_number = 0;
+  g_smi.sockets[0][0].bdfId = bdf.as_uint;
+  uint32_t idx = 0;
+  amd_smi_getDeviceIndexByPciBusId("0000:c3:0f.0", &idx);
+  EXPECT_EQ(idx, 9u);
 }

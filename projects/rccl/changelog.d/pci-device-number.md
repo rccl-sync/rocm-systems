@@ -1,0 +1,1 @@
+Fixed `amd_smi_getDeviceIndexByPciBusId` on the amd_smi_lib backend (`RCCL_USE_AMD_SMI_LIB=1`) dropping the high hex digit of the PCI device number. GPUs at device numbers 0x10 and above are now looked up at their real BDF, rather than resolving to the wrong GPU or failing with "device index not found".
