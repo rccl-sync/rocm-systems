@@ -400,4 +400,265 @@ TEST_F(NetIbRegMicrotest, DeregMrInternal_UnknownMrReturnsInternalError) {
   EXPECT_EQ(ncclIbDeregMrInternal(&base, &mr), ncclInternalError);
 }
 
+
+// Releasing the lowest cached range must keep every live range reachable as a cache hit.
+TEST_F(NetIbRegMicrotest, CacheRepair_RemoveFirstReusesSurvivors) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  const uintptr_t origin = reinterpret_cast<uintptr_t>(storage.get());
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int issued = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    if (issued == 8) return ncclInternalError;
+    *out = &mrs[issued++];
+    return ncclSuccess;
+  });
+  std::vector<ibv_mr*> released;
+  ScopedHook dereg(g_ibvDeregMr, [&released](ibv_mr* value) {
+    released.push_back(value);
+    return ncclSuccess;
+  });
+  ibv_mr* first[4]{};
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * i * page, 8, NCCL_PTR_HOST, 0, -1, 0, &first[i]),
+              ncclSuccess);
+  }
+  ASSERT_EQ(cache.population, 4);
+  ASSERT_EQ(reg.calls, 4);
+  const std::vector<ibv_mr*> firstRelease{&mrs[0]};
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, first[0]), ncclSuccess);
+  ASSERT_EQ(released, firstRelease);
+  ASSERT_EQ(cache.population, 3);
+
+  std::vector<ibv_mr*> reusedAfterFirst(3, nullptr);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * (i + 1) * page, 8, NCCL_PTR_HOST, 0, -1, 0,
+                                         &reusedAfterFirst[i]),
+              ncclSuccess);
+  }
+  std::vector<int> refs;
+  std::vector<uintptr_t> addrs;
+  for (int s = 0; s < cache.population; ++s) {
+    refs.push_back(static_cast<int>(cache.slots[s].refs));
+    addrs.push_back(cache.slots[s].addr);
+  }
+  const std::vector<ibv_mr*> laterSurvivors{first[1], first[2], first[3]};
+  const std::vector<int> sharedRefs(3, 2);
+  const std::vector<uintptr_t> survivorAddrs{origin + 2 * page, origin + 4 * page, origin + 6 * page};
+  EXPECT_EQ(std::make_tuple(reusedAfterFirst, static_cast<int>(reg.calls), refs, addrs), std::make_tuple(laterSurvivors, 4, sharedRefs, survivorAddrs));
+
+  for (ibv_mr* mr : laterSurvivors) {
+    ASSERT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  for (ibv_mr* mr : reusedAfterFirst) {
+    ASSERT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(cache.capacity, 0);
+  std::vector<int> releasesPerMr(static_cast<size_t>(issued), 0);
+  for (ibv_mr* mr : released) {
+    for (int k = 0; k < issued; ++k) releasesPerMr[k] += (mr == &mrs[k]);
+  }
+  EXPECT_EQ(releasesPerMr, std::vector<int>(static_cast<size_t>(issued), 1));
+}
+
+// Releasing an interior range must keep the ranges on both sides of it reachable as cache hits.
+TEST_F(NetIbRegMicrotest, CacheRepair_RemoveMiddleReusesSurvivors) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  const uintptr_t origin = reinterpret_cast<uintptr_t>(storage.get());
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int issued = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    if (issued == 8) return ncclInternalError;
+    *out = &mrs[issued++];
+    return ncclSuccess;
+  });
+  std::vector<ibv_mr*> released;
+  ScopedHook dereg(g_ibvDeregMr, [&released](ibv_mr* value) {
+    released.push_back(value);
+    return ncclSuccess;
+  });
+  ibv_mr* first[4]{};
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * i * page, 8, NCCL_PTR_HOST, 0, -1, 0, &first[i]),
+              ncclSuccess);
+  }
+  ASSERT_EQ(cache.population, 4);
+  ASSERT_EQ(reg.calls, 4);
+  const std::vector<ibv_mr*> middleRelease{&mrs[1]};
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, first[1]), ncclSuccess);
+  ASSERT_EQ(released, middleRelease);
+  ASSERT_EQ(cache.population, 3);
+
+  const int pageIndex[3] = {0, 4, 6};
+  std::vector<ibv_mr*> reusedAroundMiddle(3, nullptr);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + pageIndex[i] * page, 8, NCCL_PTR_HOST, 0, -1, 0,
+                                         &reusedAroundMiddle[i]),
+              ncclSuccess);
+  }
+  std::vector<int> refs;
+  std::vector<uintptr_t> addrs;
+  for (int s = 0; s < cache.population; ++s) {
+    refs.push_back(static_cast<int>(cache.slots[s].refs));
+    addrs.push_back(cache.slots[s].addr);
+  }
+  const std::vector<ibv_mr*> flankingSurvivors{first[0], first[2], first[3]};
+  const std::vector<int> sharedRefs(3, 2);
+  const std::vector<uintptr_t> survivorAddrs{origin, origin + 4 * page, origin + 6 * page};
+  EXPECT_EQ(std::make_tuple(reusedAroundMiddle, static_cast<int>(reg.calls), refs, addrs), std::make_tuple(flankingSurvivors, 4, sharedRefs, survivorAddrs));
+
+  for (ibv_mr* mr : flankingSurvivors) {
+    ASSERT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  for (ibv_mr* mr : reusedAroundMiddle) {
+    ASSERT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(cache.capacity, 0);
+  std::vector<int> releasesPerMr(static_cast<size_t>(issued), 0);
+  for (ibv_mr* mr : released) {
+    for (int k = 0; k < issued; ++k) releasesPerMr[k] += (mr == &mrs[k]);
+  }
+  EXPECT_EQ(releasesPerMr, std::vector<int>(static_cast<size_t>(issued), 1));
+}
+
+// Releasing the highest cached range already keeps the cache sorted; lower ranges must still hit.
+TEST_F(NetIbRegMicrotest, CacheRepair_RemoveLastPreservesSurvivors) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  const uintptr_t origin = reinterpret_cast<uintptr_t>(storage.get());
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int issued = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    if (issued == 8) return ncclInternalError;
+    *out = &mrs[issued++];
+    return ncclSuccess;
+  });
+  std::vector<ibv_mr*> released;
+  ScopedHook dereg(g_ibvDeregMr, [&released](ibv_mr* value) {
+    released.push_back(value);
+    return ncclSuccess;
+  });
+  ibv_mr* first[4]{};
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * i * page, 8, NCCL_PTR_HOST, 0, -1, 0, &first[i]),
+              ncclSuccess);
+  }
+  ASSERT_EQ(cache.population, 4);
+  ASSERT_EQ(reg.calls, 4);
+  const std::vector<ibv_mr*> lastRelease{&mrs[3]};
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, first[3]), ncclSuccess);
+  ASSERT_EQ(released, lastRelease);
+  ASSERT_EQ(cache.population, 3);
+
+  std::vector<ibv_mr*> reusedBeforeLast(3, nullptr);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * i * page, 8, NCCL_PTR_HOST, 0, -1, 0,
+                                         &reusedBeforeLast[i]),
+              ncclSuccess);
+  }
+  std::vector<int> refs;
+  std::vector<uintptr_t> addrs;
+  for (int s = 0; s < cache.population; ++s) {
+    refs.push_back(static_cast<int>(cache.slots[s].refs));
+    addrs.push_back(cache.slots[s].addr);
+  }
+  const std::vector<ibv_mr*> lowerSurvivors{first[0], first[1], first[2]};
+  const std::vector<int> sharedRefs(3, 2);
+  const std::vector<uintptr_t> survivorAddrs{origin, origin + 2 * page, origin + 4 * page};
+  EXPECT_EQ(std::make_tuple(reusedBeforeLast, static_cast<int>(reg.calls), refs, addrs), std::make_tuple(lowerSurvivors, 4, sharedRefs, survivorAddrs));
+
+  for (ibv_mr* mr : lowerSurvivors) {
+    ASSERT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  for (ibv_mr* mr : reusedBeforeLast) {
+    ASSERT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(cache.capacity, 0);
+  std::vector<int> releasesPerMr(static_cast<size_t>(issued), 0);
+  for (ibv_mr* mr : released) {
+    for (int k = 0; k < issued; ++k) releasesPerMr[k] += (mr == &mrs[k]);
+  }
+  EXPECT_EQ(releasesPerMr, std::vector<int>(static_cast<size_t>(issued), 1));
+}
+
+// Dropping a non-final reference must leave the MR registered and the cache untouched apart from refs.
+TEST_F(NetIbRegMicrotest, CacheRepair_ReferenceReleasePreservesLiveMr) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  const uintptr_t origin = reinterpret_cast<uintptr_t>(storage.get());
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int issued = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    if (issued == 8) return ncclInternalError;
+    *out = &mrs[issued++];
+    return ncclSuccess;
+  });
+  std::vector<ibv_mr*> released;
+  ScopedHook dereg(g_ibvDeregMr, [&released](ibv_mr* value) {
+    released.push_back(value);
+    return ncclSuccess;
+  });
+  ibv_mr* first[3]{};
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * i * page, 8, NCCL_PTR_HOST, 0, -1, 0, &first[i]),
+              ncclSuccess);
+  }
+  ibv_mr* shared = nullptr;
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * page + 16, 8, NCCL_PTR_HOST, 0, -1, 0, &shared),
+            ncclSuccess);
+  ASSERT_EQ(shared, first[1]);
+  ASSERT_EQ(reg.calls, 3);
+  ASSERT_EQ(cache.population, 3);
+
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, shared), ncclSuccess);
+  std::vector<int> refs;
+  std::vector<uintptr_t> addrs;
+  for (int s = 0; s < cache.population; ++s) {
+    refs.push_back(static_cast<int>(cache.slots[s].refs));
+    addrs.push_back(cache.slots[s].addr);
+  }
+  const std::vector<int> liveRefs(3, 1);
+  const std::vector<uintptr_t> liveAddrs{origin, origin + 2 * page, origin + 4 * page};
+  EXPECT_EQ(std::make_tuple(released.size(), refs, addrs, static_cast<int>(reg.calls)), std::make_tuple(size_t{0}, liveRefs, liveAddrs, 3));
+
+  ibv_mr* highAgain = nullptr;
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 4 * page, 8, NCCL_PTR_HOST, 0, -1, 0, &highAgain),
+            ncclSuccess);
+  EXPECT_EQ(highAgain, first[2]);
+  for (ibv_mr* mr : {first[0], first[1], first[2], highAgain}) {
+    ASSERT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(cache.capacity, 0);
+  std::vector<int> releasesPerMr(static_cast<size_t>(issued), 0);
+  for (ibv_mr* mr : released) {
+    for (int k = 0; k < issued; ++k) releasesPerMr[k] += (mr == &mrs[k]);
+  }
+  EXPECT_EQ(releasesPerMr, std::vector<int>(static_cast<size_t>(issued), 1));
+}
+
 }  // namespace
