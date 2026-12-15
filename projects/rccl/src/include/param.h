@@ -18,6 +18,9 @@ void initEnv();
 const char* ncclGetEnv(const char* name);
 
 int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int64_t* cache, int8_t* noCache);
+// Loads env, falling back to alias when env is unset or empty. Either name in NCCL_NO_CACHE disables caching.
+int64_t ncclLoadParamAlias(char const* env, char const* alias, int64_t deftVal, int64_t uninitialized, int64_t* cache,
+                           int8_t* noCache);
 
 #define NCCL_PARAM(name, env, deftVal) \
   int64_t ncclParam##name() { \
@@ -41,13 +44,14 @@ int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, i
     static int64_t cache = uninitialized; \
     static int8_t noCache = /*uninitialized*/ -1; \
     if (__builtin_expect(__atomic_load_n(&cache, __ATOMIC_RELAXED) == uninitialized, false)) { \
-      ncclLoadParam("RCCL_" env, deftVal, uninitialized, &cache, &noCache); \
+      return ncclLoadParam("RCCL_" env, deftVal, uninitialized, &cache, &noCache); \
     } \
     return cache; \
   }
 
 // RCCL_PARAM variant that also accepts the NCCL_ prefix as an alias.
 // Checks RCCL_<env> first; if unset, falls back to NCCL_<env>.
+// Listing either name in NCCL_NO_CACHE keeps the parameter uncached.
 #define RCCL_PARAM_NCCL_ALIAS(name, env, deftVal) \
   pthread_mutex_t rcclParamMutex##name = PTHREAD_MUTEX_INITIALIZER; \
   int64_t rcclParam##name() { \
@@ -56,9 +60,7 @@ int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, i
     static int64_t cache = uninitialized; \
     static int8_t noCache = /*uninitialized*/ -1; \
     if (__builtin_expect(__atomic_load_n(&cache, __ATOMIC_RELAXED) == uninitialized, false)) { \
-      const char* _s = ncclGetEnv("RCCL_" env); \
-      if (_s && strlen(_s) > 0) ncclLoadParam("RCCL_" env, deftVal, uninitialized, &cache, &noCache); \
-      else ncclLoadParam("NCCL_" env, deftVal, uninitialized, &cache, &noCache); \
+      return ncclLoadParamAlias("RCCL_" env, "NCCL_" env, deftVal, uninitialized, &cache, &noCache); \
     } \
     return cache; \
   }

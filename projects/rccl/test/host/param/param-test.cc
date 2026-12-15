@@ -786,6 +786,210 @@ TEST_F(ParamEnvFileMicrotestIsolated, InitEnv_EmptyConfFileFallsBackToHome) {
   });
 }
 
+// RCCL_PARAM and RCCL_PARAM_NCCL_ALIAS (include/param.h). NCCL_NO_CACHE latches per process, so each selection runs
+// in a fresh child, which returns its reads through a parent-owned file for the parent to check.
+
+using Reads = std::vector<int64_t>;
+constexpr char kRcclNoCacheOutVar[] = "PARAM_TEST_RCCL_NO_CACHE_OUT";
+
+// [[maybe_unused]] covers the mutex each RCCL macro defines.
+[[maybe_unused]] RCCL_PARAM(NoCacheListed, "PARAM_TEST_NO_CACHE_LISTED", 7)
+[[maybe_unused]] RCCL_PARAM(NoCacheAll, "PARAM_TEST_NO_CACHE_ALL", 8)
+[[maybe_unused]] RCCL_PARAM_NCCL_ALIAS(NoCacheAliasRccl, "PARAM_TEST_NO_CACHE_ALIAS_RCCL", 9)
+[[maybe_unused]] RCCL_PARAM_NCCL_ALIAS(NoCacheAliasNccl, "PARAM_TEST_NO_CACHE_ALIAS_NCCL", 10)
+[[maybe_unused]] RCCL_PARAM_NCCL_ALIAS(NoCacheAliasAll, "PARAM_TEST_NO_CACHE_ALIAS_ALL", 11)
+[[maybe_unused]] RCCL_PARAM_NCCL_ALIAS(NoCacheAliasUnset, "PARAM_TEST_NO_CACHE_ALIAS_UNSET", 12)
+[[maybe_unused]] RCCL_PARAM_NCCL_ALIAS(NoCacheAliasNcclListed, "PARAM_TEST_NO_CACHE_ALIAS_NCCL_LISTED", 13)
+[[maybe_unused]] RCCL_PARAM(NoCacheCached, "PARAM_TEST_NO_CACHE_CACHED", 14)
+[[maybe_unused]] RCCL_PARAM_NCCL_ALIAS(NoCacheCachedAlias, "PARAM_TEST_NO_CACHE_CACHED_ALIAS", 15)
+[[maybe_unused]] RCCL_PARAM_NCCL_ALIAS(NoCacheCachedFallback, "PARAM_TEST_NO_CACHE_CACHED_FALLBACK", 16)
+NCCL_PARAM(NoCacheNccl, "PARAM_TEST_NO_CACHE_NCCL", 17)
+
+// Runs read in a child whose NCCL_NO_CACHE is noCacheList and returns its count reads.
+void RunRcclNoCache(const char* name, const std::string& noCacheList, std::function<Reads()> read, size_t count,
+                    Reads* reads) {
+  // The child re-runs this body; it must use the path the parent picked.
+  std::string path = ::testing::TempDir() + "param_rccl_no_cache_" + std::to_string(getpid()) + ".out";
+  if (const char* inherited = std::getenv(kRcclNoCacheOutVar)) path = inherited;
+  std::remove(path.c_str());
+
+  auto child = [noCacheList, read]() {
+    g_pluginEnv["NCCL_NO_CACHE"] = noCacheList;
+    Reads childReads = read();
+    const char* out = std::getenv(kRcclNoCacheOutVar);
+    ASSERT_NE(nullptr, out);
+    FILE* f = std::fopen(out, "w");
+    ASSERT_NE(nullptr, f);
+    for (int64_t v : childReads) EXPECT_LT(0, std::fprintf(f, "%lld\n", static_cast<long long>(v)));
+    ASSERT_EQ(0, std::fclose(f));
+  };
+  RcclUnitTesting::ProcessIsolatedTestRunner runner;
+  runner.registerTest(RcclUnitTesting::ProcessIsolatedTestRunner::TestConfig(name, child)
+                          .withEnvironment({{kRcclNoCacheOutVar, path}})
+                          .withCleanEnvironment(false));
+  ASSERT_TRUE(runner.executeAllTests());
+
+  FILE* f = std::fopen(path.c_str(), "r");
+  ASSERT_NE(nullptr, f);
+  long long value = 0;
+  while (std::fscanf(f, "%lld", &value) == 1) reads->push_back(value);
+  const bool readToEnd = std::feof(f) && !std::ferror(f);
+  ASSERT_EQ(0, std::fclose(f));
+  ASSERT_EQ(0, std::remove(path.c_str()));
+  ASSERT_TRUE(readToEnd);
+  ASSERT_EQ(count, reads->size());
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_ListedValues) {
+  auto read = [] {
+    Reads reads{rcclParamNoCacheListed()};
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_LISTED"] = "21";
+    reads.push_back(rcclParamNoCacheListed());
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_LISTED"] = "22";
+    reads.push_back(rcclParamNoCacheListed());
+    return reads;
+  };
+  Reads listedReads;
+  ASSERT_NO_FATAL_FAILURE(
+      RunRcclNoCache("Param_RcclNoCache_ListedValues", "RCCL_PARAM_TEST_NO_CACHE_LISTED", read, 3, &listedReads));
+  EXPECT_EQ((Reads{7, 21, 22}), listedReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AllDefaults) {
+  auto read = [] {
+    Reads reads{rcclParamNoCacheAll()};
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_ALL"] = "31";
+    reads.push_back(rcclParamNoCacheAll());
+    g_pluginEnv.erase("RCCL_PARAM_TEST_NO_CACHE_ALL");
+    reads.push_back(rcclParamNoCacheAll());
+    return reads;
+  };
+  Reads allReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_AllDefaults", "ALL", read, 3, &allReads));
+  EXPECT_EQ((Reads{8, 31, 8}), allReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasRcclValues) {
+  auto read = [] {
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_ALIAS_RCCL"] = "49";
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_ALIAS_RCCL"] = "41";
+    Reads reads{rcclParamNoCacheAliasRccl()};
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_ALIAS_RCCL"] = "42";
+    reads.push_back(rcclParamNoCacheAliasRccl());
+    return reads;
+  };
+  Reads aliasRcclReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_AliasRcclValues", "RCCL_PARAM_TEST_NO_CACHE_ALIAS_RCCL",
+                                         read, 2, &aliasRcclReads));
+  EXPECT_EQ((Reads{41, 42}), aliasRcclReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasNcclValues) {
+  auto read = [] {
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_ALIAS_NCCL"] = "51";
+    Reads reads{rcclParamNoCacheAliasNccl()};
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_ALIAS_NCCL"] = "52";
+    reads.push_back(rcclParamNoCacheAliasNccl());
+    return reads;
+  };
+  Reads aliasNcclReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_AliasNcclValues", "NCCL_PARAM_TEST_NO_CACHE_ALIAS_NCCL",
+                                         read, 2, &aliasNcclReads));
+  EXPECT_EQ((Reads{51, 52}), aliasNcclReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasAllDefaults) {
+  auto read = [] {
+    Reads reads{rcclParamNoCacheAliasAll()};
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_ALIAS_ALL"] = "61";
+    reads.push_back(rcclParamNoCacheAliasAll());
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_ALIAS_ALL"] = "62";
+    reads.push_back(rcclParamNoCacheAliasAll());
+    g_pluginEnv.erase("RCCL_PARAM_TEST_NO_CACHE_ALIAS_ALL");
+    g_pluginEnv.erase("NCCL_PARAM_TEST_NO_CACHE_ALIAS_ALL");
+    reads.push_back(rcclParamNoCacheAliasAll());
+    return reads;
+  };
+  Reads aliasAllReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_AliasAllDefaults", "ALL", read, 4, &aliasAllReads));
+  EXPECT_EQ((Reads{11, 61, 62, 11}), aliasAllReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasRcclInitiallyUnset) {
+  auto read = [] {
+    Reads reads{rcclParamNoCacheAliasUnset()};
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_ALIAS_UNSET"] = "71";
+    reads.push_back(rcclParamNoCacheAliasUnset());
+    return reads;
+  };
+  Reads aliasUnsetReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_AliasRcclInitiallyUnset",
+                                         "RCCL_PARAM_TEST_NO_CACHE_ALIAS_UNSET", read, 2, &aliasUnsetReads));
+  EXPECT_EQ((Reads{12, 71}), aliasUnsetReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasNcclSelectedWithRcclValue) {
+  auto read = [] {
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_ALIAS_NCCL_LISTED"] = "81";
+    Reads reads{rcclParamNoCacheAliasNcclListed()};
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_ALIAS_NCCL_LISTED"] = "82";
+    reads.push_back(rcclParamNoCacheAliasNcclListed());
+    return reads;
+  };
+  Reads ncclSelectedReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_AliasNcclSelectedWithRcclValue",
+                                         "NCCL_PARAM_TEST_NO_CACHE_ALIAS_NCCL_LISTED", read, 2, &ncclSelectedReads));
+  EXPECT_EQ((Reads{81, 82}), ncclSelectedReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_CachedRccl) {
+  auto read = [] {
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_CACHED"] = "91";
+    Reads reads{rcclParamNoCacheCached()};
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_CACHED"] = "92";
+    reads.push_back(rcclParamNoCacheCached());
+    return reads;
+  };
+  Reads cachedRcclReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_CachedRccl", "RCCL_PARAM_TEST_NO_CACHE_OTHER", read, 2,
+                                         &cachedRcclReads));
+  EXPECT_EQ((Reads{91, 91}), cachedRcclReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_CachedAliasPrecedence) {
+  auto read = [] {
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_CACHED_ALIAS"] = "101";
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_CACHED_ALIAS"] = "109";
+    Reads reads{rcclParamNoCacheCachedAlias()};
+    g_pluginEnv["RCCL_PARAM_TEST_NO_CACHE_CACHED_ALIAS"] = "102";
+    reads.push_back(rcclParamNoCacheCachedAlias());
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_CACHED_FALLBACK"] = "103";
+    reads.push_back(rcclParamNoCacheCachedFallback());
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_CACHED_FALLBACK"] = "104";
+    reads.push_back(rcclParamNoCacheCachedFallback());
+    return reads;
+  };
+  Reads cachedAliasReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_CachedAliasPrecedence", "RCCL_PARAM_TEST_NO_CACHE_OTHER",
+                                         read, 4, &cachedAliasReads));
+  EXPECT_EQ((Reads{101, 101, 103, 103}), cachedAliasReads);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_NcclUncachedControl) {
+  auto read = [] {
+    Reads reads{ncclParamNoCacheNccl()};
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_NCCL"] = "111";
+    reads.push_back(ncclParamNoCacheNccl());
+    g_pluginEnv["NCCL_PARAM_TEST_NO_CACHE_NCCL"] = "112";
+    reads.push_back(ncclParamNoCacheNccl());
+    return reads;
+  };
+  Reads ncclUncachedReads;
+  ASSERT_NO_FATAL_FAILURE(RunRcclNoCache("Param_RcclNoCache_NcclUncachedControl", "NCCL_PARAM_TEST_NO_CACHE_NCCL",
+                                         read, 3, &ncclUncachedReads));
+  EXPECT_EQ((Reads{17, 111, 112}), ncclUncachedReads);
+}
+
 TEST_F(ParamEnvFileMicrotestIsolated, InitEnv_WithoutConfFileOrHomeReadsOnlySystemFiles) {
   RUN_ISOLATED_TEST("Param_InitEnv_EtcOnly", []() {
     g_fopenRedirect["/etc/rccl.conf"] = "/nonexistent/param_test.conf";
