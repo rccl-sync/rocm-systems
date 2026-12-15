@@ -146,20 +146,41 @@ ncclResult_t ncclDdaFabricCommInit(ncclComm* comm) {
   const size_t epochLen = ddaLLEpochCount(nRanks, nBlocksMax);
   ncclResult_t res = ncclSuccess;
 
-  res = ncclCuMemAlloc(&scratch, &scratchHandle, ncclCuMemHandleType, bytes, comm->memManager);
-  if (res != ncclSuccess || scratch == nullptr) {
-    INFO(NCCL_INIT, "ncclDdaFabricCommInit: VMM scratch alloc failed; skipping fabric DDA path");
-    scratch = nullptr;
-    goto fail;
+  {
+    // Every rank votes on its scratch before the handle exchange, so a local failure cannot leave peers waiting in an
+    // exchange this rank skips. The one-byte vote keeps it apart from the later sizeof(int) exchanges.
+    bool scratchReady = true;
+    res = ncclCuMemAlloc(&scratch, &scratchHandle, ncclCuMemHandleType, bytes, comm->memManager);
+    if (res != ncclSuccess || scratch == nullptr) {
+      INFO(NCCL_INIT, "ncclDdaFabricCommInit: VMM scratch alloc failed; skipping fabric DDA path");
+      scratch = nullptr;
+      scratchReady = false;
+    }
+
+    if (scratchReady) {
+      handler = new (std::nothrow) ncclFabricMemHandler(comm->bootstrap, comm->rank, nRanks, comm->memManager);
+      if (handler == nullptr) {
+        WARN("ncclDdaFabricCommInit: OOM allocating ncclFabricMemHandler");
+        scratchReady = false;
+      }
+    }
+
+    if (scratchReady && handler->addSelfDeviceMem(scratch, scratchHandle, bytes) != ncclSuccess) {
+      WARN("ncclDdaFabricCommInit: registering the scratch with the fabric handler failed");
+      scratchReady = false;
+    }
+
+    std::vector<char> allScratchReady(nRanks, 0);
+    allScratchReady[comm->rank] = scratchReady ? 1 : 0;
+    NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, allScratchReady.data(), sizeof(char)), res, fail);
+    for (int r = 0; r < nRanks; ++r) {
+      if (!allScratchReady[r]) {
+        INFO(NCCL_INIT, "ncclDdaFabricCommInit: rank %d failed to set up its scratch; skipping fabric DDA path", r);
+        goto fail;
+      }
+    }
   }
 
-  handler = new (std::nothrow) ncclFabricMemHandler(comm->bootstrap, comm->rank, nRanks, comm->memManager);
-  if (handler == nullptr) {
-    WARN("ncclDdaFabricCommInit: OOM allocating ncclFabricMemHandler");
-    goto fail;
-  }
-
-  NCCLCHECKGOTO(handler->addSelfDeviceMem(scratch, scratchHandle, bytes), res, fail);
   NCCLCHECKGOTO(handler->exchangeMemPtrs(), res, fail);
 
   CUDACHECKGOTO(cudaMalloc(&peerDev, nRanks * sizeof(void*)), res, fail);

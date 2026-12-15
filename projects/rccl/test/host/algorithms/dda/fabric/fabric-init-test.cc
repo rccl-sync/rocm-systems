@@ -229,6 +229,106 @@ using FabricInitCommFiniMicrotest = FabricInitMicrotest;
 // ncclDdaFabricCommInit: skips
 // ---------------------------------------------------------------------------
 
+TEST_F(FabricInitCommInitMicrotest, ScratchRepair_LocalAllocFailureVotes) {
+  FailWhen(
+      g_hipMemCreate,
+      [](hipMemGenericAllocationHandle_t*, size_t size, const hipMemAllocationProp*, unsigned long long) {
+        return size == static_cast<size_t>(kScratchBytes);
+      },
+      hipErrorOutOfMemory);
+  std::vector<int> localFailSizes;
+  int localFailVote = -1;
+  auto mirror = g_bootstrapAllGather;
+  ScopedHook gather(g_bootstrapAllGather,
+                    [this, &localFailSizes, &localFailVote, mirror](void* state, void* allData, int size) {
+                      localFailSizes.push_back(size);
+                      if (size == static_cast<int>(sizeof(char)) && localFailVote < 0) {
+                        localFailVote = static_cast<char*>(allData)[comm_->rank];
+                      }
+                      return mirror(state, allData, size);
+                    });
+
+  const ncclResult_t localFailResult = ncclDdaFabricCommInit(comm_.get());
+
+  EXPECT_EQ(localFailResult, ncclSuccess);
+  ASSERT_EQ(std::make_tuple(localFailSizes, localFailVote), std::make_tuple(std::vector<int>{static_cast<int>(sizeof(int)), 1}, 0));
+  ExpectNoFabricState(*comm_);
+  EXPECT_TRUE(AllReleased());
+}
+
+TEST_F(FabricInitCommInitMicrotest, ScratchRepair_PeerFailureStopsExchange) {
+  std::vector<int> peerFailSizes;
+  int peerFailVote = -1;
+  auto mirror = g_bootstrapAllGather;
+  ScopedHook gather(g_bootstrapAllGather,
+                    [this, &peerFailSizes, &peerFailVote, mirror](void* state, void* allData, int size) {
+                      peerFailSizes.push_back(size);
+                      ncclResult_t result = mirror(state, allData, size);
+                      if (result == ncclSuccess && size == static_cast<int>(sizeof(char)) && peerFailVote < 0) {
+                        auto* votes = static_cast<char*>(allData);
+                        peerFailVote = votes[comm_->rank];
+                        votes[PeerRanks(comm_->nRanks, comm_->rank)[0]] = 0;
+                      }
+                      return result;
+                    });
+
+  const ncclResult_t peerFailResult = ncclDdaFabricCommInit(comm_.get());
+
+  EXPECT_EQ(peerFailResult, ncclSuccess);
+  ASSERT_EQ(std::make_tuple(peerFailSizes, peerFailVote), std::make_tuple(std::vector<int>{static_cast<int>(sizeof(int)), 1}, 1));
+  ExpectNoFabricState(*comm_);
+  EXPECT_TRUE(AllReleased());
+}
+
+TEST_F(FabricInitCommInitMicrotest, ScratchRepair_VoteFailureStopsExchange) {
+  std::vector<int> voteFailSizes;
+  auto mirror = g_bootstrapAllGather;
+  ScopedHook gather(g_bootstrapAllGather, [&voteFailSizes, mirror](void* state, void* allData, int size) {
+    voteFailSizes.push_back(size);
+    if (size == static_cast<int>(sizeof(char))) return ncclRemoteError;
+    return mirror(state, allData, size);
+  });
+
+  const ncclResult_t voteFailResult = ncclDdaFabricCommInit(comm_.get());
+
+  EXPECT_EQ(voteFailResult, ncclSuccess);
+  ASSERT_EQ(voteFailSizes, (std::vector<int>{static_cast<int>(sizeof(int)), static_cast<int>(sizeof(char))}));
+  ExpectNoFabricState(*comm_);
+  EXPECT_TRUE(AllReleased());
+}
+
+TEST_F(FabricInitCommInitMicrotest, ScratchRepair_HealthyInit) {
+  std::vector<int> healthySizes;
+  auto mirror = g_bootstrapAllGather;
+  ScopedHook gather(g_bootstrapAllGather, [&healthySizes, mirror](void* state, void* allData, int size) {
+    healthySizes.push_back(size);
+    return mirror(state, allData, size);
+  });
+
+  const ncclResult_t healthyResult = ncclDdaFabricCommInit(comm_.get());
+
+  ASSERT_FALSE(healthySizes.empty());
+  EXPECT_EQ(std::make_tuple(healthyResult, healthySizes.front(), healthySizes.back(), comm_->ddaScratchBytes, comm_->ddaFabricMaxBlocks, comm_->ddaLLEpochLen), std::make_tuple(ncclSuccess, static_cast<int>(sizeof(int)), static_cast<int>(sizeof(int)), static_cast<size_t>(kScratchBytes), kCuCount, kCuCount));
+  EXPECT_NE(comm_->ddaFabricMemHandler, nullptr);
+  EXPECT_NE(comm_->ddaFabricBarrierState, nullptr);
+  ASSERT_EQ(ncclDdaFabricCommFini(comm_.get()), ncclSuccess);
+  ExpectNoFabricResources(*comm_);
+  EXPECT_TRUE(AllReleased());
+}
+
+TEST_F(FabricInitCommInitMicrotest, ScratchRepair_NullComm) {
+  ScopedHook gather(g_bootstrapAllGather, g_bootstrapAllGather);  // count only
+  ScopedHook create(g_hipMemCreate, g_hipMemCreate);              // count only
+  ScopedHook deviceMalloc(g_hipMalloc, g_hipMalloc);              // count only
+
+  const ncclResult_t nullCommResult = ncclDdaFabricCommInit(nullptr);
+
+  const int nullCommGathers = gather.calls;
+  const int nullCommCreates = create.calls;
+  const int nullCommMallocs = deviceMalloc.calls;
+  EXPECT_EQ(std::make_tuple(nullCommResult, nullCommGathers, nullCommCreates, nullCommMallocs), std::make_tuple(ncclSuccess, 0, 0, 0));
+}
+
 TEST_F(FabricInitCommInitMicrotest, CommInit_NullComm_ReturnsSuccess) {
   EXPECT_EQ(ncclDdaFabricCommInit(nullptr), ncclSuccess);
 }
