@@ -1020,7 +1020,7 @@ TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_ProtoLL128_RoundsChunkSizeTo
 // Named for what it actually shows (the per-part byte split); it does not independently exercise the
 // per-channel ringTasks reset, since all 3 channels here share one rankToIndex and see identical tasks,
 // so a broken reset would just be overwritten with the same values and stay unobservable.
-TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_ThreeChannels_SplitsBytesPerPart) {
+TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_ThreeChannels_SplitsBytesPerPart_BackedBuffers) {
   ScheduleBcastTasksToPlan_Scene scene(/*numPeers=*/2);
   scene.rankToIndex[0] = 0;  // ringDepth 0
   scene.rankToIndex[1] = 1;  // ringDepth = nRanks(2) - 1 = 1, empty (count 0): keeps this test to one task
@@ -1028,9 +1028,11 @@ TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_ThreeChannels_SplitsBytesPer
   scene.comm->channels[2].ring.rankToIndex = scene.rankToIndex.get();
   scene.comm->buffSizes[NCCL_PROTO_SIMPLE] = 4096;
 
+  std::vector<char> sendBuffer(301), recvBuffer(301);
   ncclTaskBcast task0{};
+  task0.sendbuff = sendBuffer.data();
+  task0.recvbuff = recvBuffer.data();
   task0.count = 301;  // divUp(301,3)=101; alignUp(_,256) makes part 1's slice land empty
-  task0.recvbuff = reinterpret_cast<void*>(0x4000);
   ncclTaskBcast task1{};
   task1.count = 0;
   scene.peers[0].bcastQueue.head = &task0;
@@ -1054,21 +1056,24 @@ TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_ThreeChannels_SplitsBytesPer
   // part 2: bytes 45 (256..alignUp(303,256)=301, clamped to count).
   ASSERT_EQ(items.size(), 2u);
   EXPECT_EQ(items[0]->bytes, 256u);
-  EXPECT_EQ(items[0]->recvbuff, reinterpret_cast<char*>(0x4000));  // part 0's offset_lo is 0
+  EXPECT_EQ(items[0]->recvbuff, recvBuffer.data());  // part 0's offset_lo is 0
   EXPECT_EQ(items[1]->bytes, 45u);
-  EXPECT_EQ(items[1]->recvbuff, reinterpret_cast<char*>(0x4000) + 256);  // part 2's offset_lo is 256
+  EXPECT_EQ(items[1]->recvbuff, recvBuffer.data() + 256);  // part 2's offset_lo is 256
   EXPECT_EQ(workBatchChannelIds, (std::vector<int>{0, 2}));  // channel 1 never called: its slice was empty
   EXPECT_EQ(proxyOpChannelIds, (std::vector<int>{0, 2}));
   EXPECT_EQ(scene.plan->channelMask.masks[0] & 0b101u, 0b101u);  // channels 0 and 2 set, not 1
 }
 
-TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_PartBytes_RoundsCountUpNotDown) {
+TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_PartBytes_RoundsCountUpNotDown_BackedBuffers) {
   ScheduleBcastTasksToPlan_Scene scene(/*numPeers=*/1);
   scene.rankToIndex[0] = 0;
   scene.comm->channels[1].ring.rankToIndex = scene.rankToIndex.get();
   scene.comm->buffSizes[NCCL_PROTO_SIMPLE] = 4096;
 
+  std::vector<char> sendBuffer(513), recvBuffer(513);
   ncclTaskBcast task{};
+  task.sendbuff = sendBuffer.data();
+  task.recvbuff = recvBuffer.data();
   task.count = 513;  // divUp(513,2)=257, floor(513,2)=256: the two straddle the 256-byte alignUp boundary
   scene.peers[0].bcastQueue.head = &task;
 
@@ -1103,15 +1108,17 @@ TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_AddProxyOpIfNeededFails_Prop
   EXPECT_EQ(proxyOpHook.calls, 1);
 }
 
-TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_WarpSpeedMultiplierAbove1_HalvesChannelsAtRealCallSite) {
+TEST_F(SchedulerMicrotest, ScheduleBcastTasksToPlan_WarpSpeedMultiplierAbove1_HalvesChannelsAtRealCallSite_BackedBuffers) {
   ScheduleBcastTasksToPlan_Scene scene(/*numPeers=*/1);
   scene.comm->channels[1].ring.rankToIndex = scene.rankToIndex.get();
   scene.comm->buffSizes[NCCL_PROTO_SIMPLE] = 4096;
   scene.comm->warpSpeedChannelMultiplier = 2;  // agvChannelCount must halve nMaxChannels(4) to 2 right here
 
+  std::vector<char> sendBuffer(512), recvBuffer(512);
   ncclTaskBcast task{};
+  task.sendbuff = sendBuffer.data();
+  task.recvbuff = recvBuffer.data();
   task.count = 512;
-  task.recvbuff = reinterpret_cast<void*>(0x4000);
   scene.peers[0].bcastQueue.head = &task;
 
   auto algoInfoHook = ScheduleBcastTasksToPlan_StubAlgoInfoAndFuncId(NCCL_PROTO_SIMPLE, /*nMaxChannels=*/4);
@@ -2535,9 +2542,8 @@ TEST_F(SchedulerMicrotest, MakeSymmetricTaskList_FinalAssignmentLoop_StopsAtIsSy
   EXPECT_EQ(first->next->next->next, nullptr);
 }
 
-// Known bug reproduction, not correct-behavior coverage: the fallback loop at symmetric_sched.cc:259-270 never
-// sets remainTasksTail->next = nullptr, so the remainder list's tail keeps its stale classification-time ->next.
-TEST_F(SchedulerMicrotest, MakeSymmetricTaskList_KnownBug_FallbackTailNextNotNulled_AliasesNextBatchHead) {
+// A fallback list must terminate before the next symmetric batch.
+TEST_F(SchedulerMicrotest, MakeSymmetricTaskList_FallbackTailTerminatesBeforeNextSymmetricBatch) {
   MakeSymmetricTaskList_Scene scene;
   g_symRegType = ncclSymSendRegRecvReg;
   // Room for exactly 2 works per batch, not 3: same split as ...ArgsSizeBudgetExhausted_SplitsIntoTwoBatches.
@@ -2578,9 +2584,8 @@ TEST_F(SchedulerMicrotest, MakeSymmetricTaskList_KnownBug_FallbackTailNextNotNul
   ASSERT_NE(taskFirst.next, nullptr);
   EXPECT_EQ(taskFirst.next, &taskSecond);
 
-  // The bug: taskSecond is the remainder list's tail, so taskSecond.next should be nullptr. It is instead
-  // still the stale classification-time pointer to taskThird, aliasing a node also live in collSymTaskQueue.
-  EXPECT_EQ(taskSecond.next, &taskThird);
+  // The fallback tail must not include a task already on the symmetric queue.
+  EXPECT_EQ(taskSecond.next, nullptr);
 
   // taskThird is genuinely enqueued by batch 2's success path, not merely dangling off taskSecond.
   ncclTaskColl* queued = ncclIntruQueueHead(&scene.comm->planner.collSymTaskQueue);
@@ -2590,6 +2595,166 @@ TEST_F(SchedulerMicrotest, MakeSymmetricTaskList_KnownBug_FallbackTailNextNotNul
 }
 
 // ncclSymmetricTaskScheduler setup + work-counting loop (symmetric_sched.cc:299-352); packing's own fields unasserted.
+
+#include <tuple>
+
+// Walks a task list, stopping one node past limit so a stale or cyclic link fails instead of hanging.
+static std::vector<ncclTaskColl*> RemainderRepair_Walk(ncclTaskColl* head, size_t limit) {
+  std::vector<ncclTaskColl*> seen;
+  for (ncclTaskColl* t = head; t != nullptr && seen.size() <= limit; t = t->next) seen.push_back(t);
+  return seen;
+}
+
+// n Broadcast tasks chained in input order. Classification reverses them, so tasks[n-1] heads the bucket.
+static std::vector<ncclTaskColl> RemainderRepair_MakeChain(int n) {
+  std::vector<ncclTaskColl> tasks(n);
+  for (int i = 0; i < n; ++i) {
+    tasks[i].func = ncclFuncBroadcast;
+    tasks[i].datatype = ncclInt8;
+    tasks[i].next = (i + 1 < n) ? &tasks[i + 1] : nullptr;
+  }
+  return tasks;
+}
+
+// Registered windows and room for exactly 2 works per batch, as in ...ArgsSizeBudgetExhausted_SplitsIntoTwoBatches.
+static void RemainderRepair_TwoWorkBatches(MakeSymmetricTaskList_Scene& scene, int nTasksColl) {
+  g_symRegType = ncclSymSendRegRecvReg;
+  scene.comm->planner.nTasksColl = nTasksColl;
+  scene.comm->workArgsBytes = static_cast<uint32_t>(symkMaxDevWorkArgsSize(symkMaxLaunchChannels(scene.comm.get()), 2, false));
+}
+
+static std::vector<ncclTaskColl*> RemainderRepair_SymQueue(MakeSymmetricTaskList_Scene& scene) {
+  return RemainderRepair_Walk(ncclIntruQueueHead(&scene.comm->planner.collSymTaskQueue), 8);
+}
+
+TEST_F(SchedulerMicrotest, RemainderRepair_MissingKernelKeepsQueuesDisjoint) {
+  MakeSymmetricTaskList_Scene scene;
+  RemainderRepair_TwoWorkBatches(scene, /*nTasksColl=*/6);
+  // Batches in processing order: {tasks[3], tasks[2]}, then {tasks[1], tasks[0]}.
+  std::vector<ncclTaskColl> tasks = RemainderRepair_MakeChain(4);
+  int tuningCalls = 0;
+  ScopedHook tuningHook(g_tuningCompute, [&](struct ncclTuningInput_t*, struct ncclTuningResult_t* result) {
+    // Batch 1 finds no kernel and falls back; batch 2 gets one.
+    if (++tuningCalls == 2) {
+      result->symKernelId = ncclSymkKernelId_AllGather_LL;
+      result->nChannels = 1;
+      result->nWarps = 1;
+    }
+    return ncclSuccess;
+  });
+  struct ncclTaskColl* remainTasksHead = nullptr;
+
+  ASSERT_EQ(ncclMakeSymmetricTaskList(scene.comm.get(), &tasks[0], nullptr, &remainTasksHead, &scene.needGenkDevComm), ncclSuccess);
+  ASSERT_EQ(tuningHook.calls, 2);
+
+  const std::vector<ncclTaskColl*> missingKernelRemainder = RemainderRepair_Walk(remainTasksHead, 8);
+  const std::vector<ncclTaskColl*> missingKernelSymQueue = RemainderRepair_SymQueue(scene);
+  const std::vector<ncclTaskColl*> expectedMissingKernelRemainder{&tasks[3], &tasks[2]};
+  const std::vector<ncclTaskColl*> expectedMissingKernelSymQueue{&tasks[1], &tasks[0]};
+  EXPECT_EQ(std::make_tuple(missingKernelRemainder, missingKernelSymQueue), std::make_tuple(expectedMissingKernelRemainder, expectedMissingKernelSymQueue));
+  EXPECT_EQ(scene.comm->planner.nTasksColl, 4);  // 6 - 4 classified + 2 fallen back
+  EXPECT_EQ(tasks[1].devFuncId, static_cast<uint32_t>(ncclSymkKernelId_AllGather_LL));
+  EXPECT_EQ(tasks[0].devFuncId, static_cast<uint32_t>(ncclSymkKernelId_AllGather_LL));
+}
+
+TEST_F(SchedulerMicrotest, RemainderRepair_SysmemFallbackKeepsQueuesDisjoint) {
+  MakeSymmetricTaskList_Scene scene;
+  RemainderRepair_TwoWorkBatches(scene, /*nTasksColl=*/3);
+  // Batches in processing order: {tasks[2], tasks[1]}, then {tasks[0]}.
+  std::vector<ncclTaskColl> tasks = RemainderRepair_MakeChain(3);
+  ncclDevrWindow plainWin = SymWindow(0x10000);
+  ncclDevrWindow sysmemWin = SymWindow(0x20000);
+  for (int i = 0; i < 3; ++i) {
+    tasks[i].sendbuff = reinterpret_cast<void*>(0x10000 + i * 0x100);
+    tasks[i].recvbuff = reinterpret_cast<void*>(0x10080 + i * 0x100);
+  }
+  tasks[2].sendbuff = reinterpret_cast<void*>(0x20000);  // batch 1's head: only its send window has sysmem
+  ScopedHook findWindowHook(g_devrFindWindow, [&](struct ncclComm*, void const* ptr, struct ncclDevrWindow** window) {
+    *window = (ptr == tasks[2].sendbuff) ? &sysmemWin : &plainWin;
+    return ncclSuccess;
+  });
+  ScopedHook sysmemHook(g_devrWindowHasSysmemSegment, [&](struct ncclDevrWindow* win) { return win == &sysmemWin; });
+  ScopedHook tuningHook(g_tuningCompute, MakeSymmetricTaskList_TuningFindsKernel(1, 1));
+  struct ncclTaskColl* remainTasksHead = nullptr;
+
+  ASSERT_EQ(ncclMakeSymmetricTaskList(scene.comm.get(), &tasks[0], nullptr, &remainTasksHead, &scene.needGenkDevComm), ncclSuccess);
+  ASSERT_EQ(findWindowHook.calls, 6);  // send and recv lookups for all three tasks
+  ASSERT_EQ(tuningHook.calls, 2);
+
+  const std::vector<ncclTaskColl*> sysmemRemainder = RemainderRepair_Walk(remainTasksHead, 8);
+  const std::vector<ncclTaskColl*> sysmemSymQueue = RemainderRepair_SymQueue(scene);
+  const std::vector<ncclTaskColl*> expectedSysmemRemainder{&tasks[2], &tasks[1]};
+  const std::vector<ncclTaskColl*> expectedSysmemSymQueue{&tasks[0]};
+  EXPECT_EQ(std::make_tuple(sysmemRemainder, sysmemSymQueue), std::make_tuple(expectedSysmemRemainder, expectedSysmemSymQueue));
+  EXPECT_EQ(scene.comm->planner.nTasksColl, 2);  // 3 - 3 classified + 2 fallen back
+  EXPECT_EQ(tasks[0].devFuncId, static_cast<uint32_t>(ncclSymkKernelId_AllGather_LL));
+}
+
+TEST_F(SchedulerMicrotest, RemainderRepair_AllFallbackPreservesEveryTask) {
+  MakeSymmetricTaskList_Scene scene;
+  RemainderRepair_TwoWorkBatches(scene, /*nTasksColl=*/5);
+  // Batches in processing order: {tasks[4], tasks[3]}, {tasks[2], tasks[1]}, {tasks[0]}.
+  std::vector<ncclTaskColl> tasks = RemainderRepair_MakeChain(5);
+  ScopedHook tuningHook(g_tuningCompute, MakeSymmetricTaskList_TuningSucceeds());
+  struct ncclTaskColl* remainTasksHead = nullptr;
+
+  ASSERT_EQ(ncclMakeSymmetricTaskList(scene.comm.get(), &tasks[0], nullptr, &remainTasksHead, &scene.needGenkDevComm), ncclSuccess);
+  ASSERT_EQ(tuningHook.calls, 3);
+
+  const std::vector<ncclTaskColl*> allFallbackRemainder = RemainderRepair_Walk(remainTasksHead, 8);
+  const std::vector<ncclTaskColl*> allFallbackSymQueue = RemainderRepair_SymQueue(scene);
+  const std::vector<ncclTaskColl*> expectedAllFallbackRemainder{&tasks[4], &tasks[3], &tasks[2], &tasks[1], &tasks[0]};
+  const std::vector<ncclTaskColl*> expectedAllFallbackSymQueue;
+  EXPECT_EQ(std::make_tuple(allFallbackRemainder, allFallbackSymQueue), std::make_tuple(expectedAllFallbackRemainder, expectedAllFallbackSymQueue));
+  EXPECT_EQ(scene.comm->planner.nTasksColl, 5);  // every classification-- undone by a fallback++
+  EXPECT_EQ((std::vector<int>{tasks[4].isSymLast, tasks[3].isSymLast, tasks[2].isSymLast, tasks[1].isSymLast, tasks[0].isSymLast}), (std::vector<int>{0, 1, 0, 1, 1}));
+}
+
+TEST_F(SchedulerMicrotest, RemainderRepair_AllSymmetricPreservesEveryTask) {
+  MakeSymmetricTaskList_Scene scene;
+  RemainderRepair_TwoWorkBatches(scene, /*nTasksColl=*/3);
+  // Batches in processing order: {tasks[2], tasks[1]}, then {tasks[0]}.
+  std::vector<ncclTaskColl> tasks = RemainderRepair_MakeChain(3);
+  ScopedHook tuningHook(g_tuningCompute, MakeSymmetricTaskList_TuningFindsKernel(1, 1));
+  struct ncclTaskColl* remainTasksHead = reinterpret_cast<struct ncclTaskColl*>(0x1);  // must be reset to nullptr
+
+  ASSERT_EQ(ncclMakeSymmetricTaskList(scene.comm.get(), &tasks[0], nullptr, &remainTasksHead, &scene.needGenkDevComm), ncclSuccess);
+  ASSERT_EQ(tuningHook.calls, 2);
+
+  const std::vector<ncclTaskColl*> allSymmetricRemainder = RemainderRepair_Walk(remainTasksHead, 8);
+  const std::vector<ncclTaskColl*> allSymmetricSymQueue = RemainderRepair_SymQueue(scene);
+  const std::vector<ncclTaskColl*> expectedAllSymmetricRemainder;
+  const std::vector<ncclTaskColl*> expectedAllSymmetricSymQueue{&tasks[2], &tasks[1], &tasks[0]};
+  EXPECT_EQ(std::make_tuple(allSymmetricRemainder, allSymmetricSymQueue), std::make_tuple(expectedAllSymmetricRemainder, expectedAllSymmetricSymQueue));
+  EXPECT_EQ(scene.comm->planner.nTasksColl, 0);  // all three stay counted as symmetric
+}
+
+TEST_F(SchedulerMicrotest, RemainderRepair_LastBatchFallbackPreservesQueues) {
+  MakeSymmetricTaskList_Scene scene;
+  RemainderRepair_TwoWorkBatches(scene, /*nTasksColl=*/4);
+  // Batches in processing order: {tasks[2], tasks[1]} succeeds, then {tasks[0]} falls back.
+  std::vector<ncclTaskColl> tasks = RemainderRepair_MakeChain(3);
+  int tuningCalls = 0;
+  ScopedHook tuningHook(g_tuningCompute, [&](struct ncclTuningInput_t*, struct ncclTuningResult_t* result) {
+    if (++tuningCalls == 1) {
+      result->symKernelId = ncclSymkKernelId_AllGather_LL;
+      result->nChannels = 1;
+      result->nWarps = 1;
+    }
+    return ncclSuccess;
+  });
+  struct ncclTaskColl* remainTasksHead = nullptr;
+
+  ASSERT_EQ(ncclMakeSymmetricTaskList(scene.comm.get(), &tasks[0], nullptr, &remainTasksHead, &scene.needGenkDevComm), ncclSuccess);
+  ASSERT_EQ(tuningHook.calls, 2);
+
+  const std::vector<ncclTaskColl*> lastBatchRemainder = RemainderRepair_Walk(remainTasksHead, 8);
+  const std::vector<ncclTaskColl*> lastBatchSymQueue = RemainderRepair_SymQueue(scene);
+  const std::vector<ncclTaskColl*> expectedLastBatchRemainder{&tasks[0]};
+  const std::vector<ncclTaskColl*> expectedLastBatchSymQueue{&tasks[2], &tasks[1]};
+  EXPECT_EQ(std::make_tuple(lastBatchRemainder, lastBatchSymQueue), std::make_tuple(expectedLastBatchRemainder, expectedLastBatchSymQueue));
+  EXPECT_EQ(scene.comm->planner.nTasksColl, 2);  // 4 - 3 classified + 1 fallen back
+}
 
 TEST_F(SchedulerMicrotest, SymmetricTaskScheduler_IsSymColl_SetTrue) {
   SymmetricTaskScheduler_Scene scene;
