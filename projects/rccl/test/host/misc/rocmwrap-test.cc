@@ -925,3 +925,138 @@ TEST_F(RocmwrapMicrotest, LibraryInit_RunsInitOnceAndReturnsItsResult) {
     },
     ::testing::ExitedWithCode(0), "");
 }
+
+#include <filesystem>
+#include <iterator>
+
+// --- kernel_config.cc's search compiled into this TU against a scratch root. Path templates (formats
+// starting with '/') are formatted under g_kcsRoot and the release is "kcs"; the readers are the real
+// ones. Every name is renamed so this copy cannot clash with a linked kernel_config object.
+
+static std::string g_kcsRoot;
+
+static int KcsUname(struct utsname* u) {
+  std::memset(u, 0, sizeof(*u));
+  std::snprintf(u->release, sizeof(u->release), "kcs");
+  return 0;
+}
+
+__attribute__((format(printf, 3, 4))) static int KcsSnprintf(char* buf, size_t len, const char* fmt, ...) {
+  char formatted[256];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(formatted, sizeof(formatted), fmt, ap);
+  va_end(ap);
+  return std::snprintf(buf, len, "%s%s", fmt[0] == '/' ? g_kcsRoot.c_str() : "", formatted);
+}
+
+bool KcsContentHasOption(const std::string& content, const char* option);
+bool KcsReadFile(const char* path, std::string* content);
+bool KcsReadGzip(const char* path, std::string* content);
+bool KcsHasConfigOption(const char* option);
+bool KcsReadFirstAvailable(std::string* content, char* pathOut, size_t pathOutLen);
+bool KcsIommuPassthroughOk(const char* cmdline);
+
+#define ncclKernelConfigContentHasOption KcsContentHasOption
+#define ncclKernelConfigReadFile KcsReadFile
+#define ncclKernelConfigReadGzip KcsReadGzip
+#define ncclKernelHasConfigOption KcsHasConfigOption
+#define ncclKernelConfigReadFirstAvailable KcsReadFirstAvailable
+#define ncclIommuPassthroughOk KcsIommuPassthroughOk
+#define kKernelConfigPathTemplates kKcsPathTemplates
+#define isConfigGzPath KcsIsConfigGzPath
+#define formatKernelConfigPath KcsFormatKernelConfigPath
+#define uname KcsUname
+#define snprintf KcsSnprintf
+#include "../../../src/misc/kernel_config.cc"
+#undef snprintf
+#undef uname
+#undef formatKernelConfigPath
+#undef isConfigGzPath
+#undef kKernelConfigPathTemplates
+#undef ncclIommuPassthroughOk
+#undef ncclKernelConfigReadFirstAvailable
+#undef ncclKernelHasConfigOption
+#undef ncclKernelConfigReadGzip
+#undef ncclKernelConfigReadFile
+#undef ncclKernelConfigContentHasOption
+
+class RocmwrapKernelSearch : public RocmwrapMicrotest {
+protected:
+  void SetUp() override {
+    RocmwrapMicrotest::SetUp();
+    char dir[] = "/tmp/rccl-kcs-XXXXXX";
+    ASSERT_NE(mkdtemp(dir), nullptr);
+    root_ = dir;
+    g_kcsRoot = root_;
+  }
+
+  void TearDown() override {
+    g_kcsRoot.clear();
+    std::error_code ec;
+    if (!root_.empty()) std::filesystem::remove_all(root_, ec);
+    RocmwrapMicrotest::TearDown();
+  }
+
+  // Creates root_ + path (and its directories) holding exactly `content`; "" makes a zero-byte file.
+  void WriteConfig(const std::string& path, const std::string& content) {
+    const std::filesystem::path file = root_ + path;
+    std::filesystem::create_directories(file.parent_path());
+    std::ofstream out(file);
+    out << content;
+  }
+
+  // "<path>|<content>" for the config the search returns, or "none" when it returns false.
+  // Without a path buffer the reported path stays "unset".
+  static std::string Search(bool wantPath = true) {
+    std::string content;
+    char path[128] = "unset";
+    const bool found = KcsReadFirstAvailable(&content, wantPath ? path : nullptr, wantPath ? sizeof(path) : 0);
+    return found ? std::string(path) + "|" + content : "none";
+  }
+
+  std::string root_;
+};
+
+// ncclKernelConfigReadFirstAvailable
+
+TEST_F(RocmwrapKernelSearch, ConfigSearch_EmptyThenValid) {
+  WriteConfig("/boot/config-kcs", "");
+  WriteConfig("/usr/src/linux/.config", "CONFIG_DMABUF_MOVE_NOTIFY=y\n");
+  EXPECT_EQ(Search(), root_ + "/usr/src/linux/.config|CONFIG_DMABUF_MOVE_NOTIFY=y\n");
+}
+
+TEST_F(RocmwrapKernelSearch, ConfigSearch_AllEmpty) {
+  WriteConfig("/boot/config-kcs", "");
+  WriteConfig("/usr/src/linux/.config", "");
+  WriteConfig("/lib/modules/kcs/build/.config", "");
+  EXPECT_EQ(Search(), "none");
+}
+
+TEST_F(RocmwrapKernelSearch, ConfigSearch_FirstNonemptyWins) {
+  WriteConfig("/boot/config-kcs", "CONFIG_PCI_P2PDMA=y\n");
+  WriteConfig("/usr/lib/modules/kcs/config", "CONFIG_FOO=y\n");
+  EXPECT_EQ(Search(), root_ + "/boot/config-kcs|CONFIG_PCI_P2PDMA=y\n");
+}
+
+TEST_F(RocmwrapKernelSearch, ConfigSearch_MissingThenValid) {
+  WriteConfig("/lib/modules/kcs/build/.config", "CONFIG_BAR=y\n");
+  EXPECT_EQ(Search(), root_ + "/lib/modules/kcs/build/.config|CONFIG_BAR=y\n");
+}
+
+TEST_F(RocmwrapKernelSearch, ConfigSearch_AllMissing) {
+  EXPECT_EQ(Search(/*wantPath=*/false), "none");
+}
+
+TEST_F(RocmwrapKernelSearch, ConfigSearch_NullOutputPath) {
+  WriteConfig("/usr/lib/kernel/config-kcs", "CONFIG_BAZ=y\n");
+  EXPECT_EQ(Search(/*wantPath=*/false), "unset|CONFIG_BAZ=y\n");
+}
+
+// The plain reader itself still accepts an empty file; only the search skips it.
+TEST_F(RocmwrapKernelSearch, ConfigSearch_DirectReaderAcceptsEmpty) {
+  WriteConfig("/boot/config-kcs", "");
+  std::string content = "stale";
+  const bool ok = KcsReadFile((root_ + "/boot/config-kcs").c_str(), &content);
+  EXPECT_EQ(std::make_pair(ok, content), std::make_pair(true, std::string()));
+}

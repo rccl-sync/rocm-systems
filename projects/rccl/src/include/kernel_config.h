@@ -22,8 +22,8 @@ bool ncclKernelConfigReadGzip(const char* path, std::string* content);
 // Scan standard kernel config locations for the running kernel.
 bool ncclKernelHasConfigOption(const char* option);
 
-// Read the first available kernel config from the standard search paths.
-// Returns false when no config file could be read.
+// Read the first readable, nonempty kernel config from the standard search paths,
+// skipping unavailable and empty candidates. Returns false when none was found.
 bool ncclKernelConfigReadFirstAvailable(std::string* content, char* pathOut, size_t pathOutLen);
 
 // True when IOMMU passthrough is configured via cmdline or kernel build default.
