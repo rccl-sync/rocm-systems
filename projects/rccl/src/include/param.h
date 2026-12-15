@@ -18,6 +18,9 @@ void initEnv();
 const char* ncclGetEnv(const char* name);
 
 int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int64_t* cache, int8_t* noCache);
+// Loads an RCCL_/NCCL_ alias pair: RCCL_<env> wins when set, and NCCL_NO_CACHE selecting either name disables caching.
+int64_t rcclLoadAliasParam(char const* rcclEnv, char const* ncclEnv, int64_t deftVal, int64_t uninitialized, int64_t* cache,
+                           int8_t* noCache);
 
 #define NCCL_PARAM(name, env, deftVal) \
   int64_t ncclParam##name() { \
@@ -41,7 +44,7 @@ int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, i
     static int64_t cache = uninitialized; \
     static int8_t noCache = /*uninitialized*/ -1; \
     if (__builtin_expect(__atomic_load_n(&cache, __ATOMIC_RELAXED) == uninitialized, false)) { \
-      ncclLoadParam("RCCL_" env, deftVal, uninitialized, &cache, &noCache); \
+      return ncclLoadParam("RCCL_" env, deftVal, uninitialized, &cache, &noCache); \
     } \
     return cache; \
   }
@@ -56,9 +59,7 @@ int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, i
     static int64_t cache = uninitialized; \
     static int8_t noCache = /*uninitialized*/ -1; \
     if (__builtin_expect(__atomic_load_n(&cache, __ATOMIC_RELAXED) == uninitialized, false)) { \
-      const char* _s = ncclGetEnv("RCCL_" env); \
-      if (_s && strlen(_s) > 0) ncclLoadParam("RCCL_" env, deftVal, uninitialized, &cache, &noCache); \
-      else ncclLoadParam("NCCL_" env, deftVal, uninitialized, &cache, &noCache); \
+      return rcclLoadAliasParam("RCCL_" env, "NCCL_" env, deftVal, uninitialized, &cache, &noCache); \
     } \
     return cache; \
   }

@@ -86,9 +86,10 @@ static void ncclGetCachePolicy(char const* env, int8_t* noCache) {
   *noCache = ncclParamIsCacheDisabled(env) ? /*noCache*/ 1 : /*cache*/ 0;
 }
 
+static std::mutex ncclLoadParamMutex;
+
 int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int64_t* cache, int8_t* noCache) {
-  static std::mutex mutex;
-  std::lock_guard<std::mutex> lock(mutex);
+  std::lock_guard<std::mutex> lock(ncclLoadParamMutex);
 
   // noCache is only load/stored within the mutex, no need for atomic
   if (*noCache == /*uninitialized*/ -1) ncclGetCachePolicy(env, noCache);
@@ -115,6 +116,18 @@ int64_t ncclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, i
 
   if (*noCache == /*cache*/ 0) COMPILER_ATOMIC_STORE(cache, value, std::memory_order_relaxed);
   return value;
+}
+
+int64_t rcclLoadAliasParam(char const* rcclEnv, char const* ncclEnv, int64_t deftVal, int64_t uninitialized,
+                           int64_t* cache, int8_t* noCache) {
+  {
+    // Either name selected by NCCL_NO_CACHE disables caching, whichever one supplies the value.
+    std::lock_guard<std::mutex> lock(ncclLoadParamMutex);
+    if (*noCache == /*uninitialized*/ -1)
+      *noCache = (ncclParamIsCacheDisabled(rcclEnv) || ncclParamIsCacheDisabled(ncclEnv)) ? /*noCache*/ 1 : /*cache*/ 0;
+  }
+  const char* str = ncclGetEnv(rcclEnv);
+  return ncclLoadParam(str && strlen(str) > 0 ? rcclEnv : ncclEnv, deftVal, uninitialized, cache, noCache);
 }
 
 const char* ncclGetEnv(const char* name) {

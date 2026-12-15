@@ -786,6 +786,180 @@ TEST_F(ParamEnvFileMicrotestIsolated, InitEnv_EmptyConfFileFallsBackToHome) {
   });
 }
 
+// RCCL_PARAM and RCCL_PARAM_NCCL_ALIAS (include/param.h). A new NCCL_NO_CACHE selection needs a fresh process, so
+// those tests read their params in a child and hand the observed values back through a file.
+
+RCCL_PARAM(RcclNoCacheListed, "PARAM_TEST_RNC_LISTED", 7)
+RCCL_PARAM(RcclNoCacheAllA, "PARAM_TEST_RNC_ALL_A", 3)
+RCCL_PARAM(RcclNoCacheAllB, "PARAM_TEST_RNC_ALL_B", -2)
+RCCL_PARAM_NCCL_ALIAS(RcclNoCacheAliasR, "PARAM_TEST_RNC_ALIAS_R", 6)
+RCCL_PARAM_NCCL_ALIAS(RcclNoCacheAliasN, "PARAM_TEST_RNC_ALIAS_N", 6)
+RCCL_PARAM_NCCL_ALIAS(RcclNoCacheAliasAllA, "PARAM_TEST_RNC_ALIAS_ALL_A", 12)
+RCCL_PARAM_NCCL_ALIAS(RcclNoCacheAliasAllB, "PARAM_TEST_RNC_ALIAS_ALL_B", -4)
+RCCL_PARAM_NCCL_ALIAS(RcclNoCacheAliasRu, "PARAM_TEST_RNC_ALIAS_RU", 6)
+RCCL_PARAM_NCCL_ALIAS(RcclNoCacheAliasNs, "PARAM_TEST_RNC_ALIAS_NS", 4)
+RCCL_PARAM(RcclNoCacheCached, "PARAM_TEST_RNC_CACHED", 7)
+RCCL_PARAM_NCCL_ALIAS(RcclNoCacheCachedAlias, "PARAM_TEST_RNC_CACHED_ALIAS", 6)
+NCCL_PARAM(RcclNoCacheNccl, "PARAM_TEST_RNC_NCCL", 3)
+
+// Same path in the parent and in its re-executed child: both run the same test.
+std::string RcclNoCacheOutPath() {
+  return ::testing::TempDir() + "param_test_rcclnocache_" +
+         ::testing::UnitTest::GetInstance()->current_test_info()->name() + ".out";
+}
+
+void RcclNoCacheReport(const std::vector<int64_t>& seen) {
+  FILE* f = std::fopen(RcclNoCacheOutPath().c_str(), "w");
+  if (f == nullptr) return;
+  for (int64_t v : seen) std::fprintf(f, "%lld\n", static_cast<long long>(v));
+  std::fclose(f);
+}
+
+// False if the child left no report; removes the report it read.
+bool RcclNoCacheCollect(std::vector<int64_t>* seen) {
+  std::string path = RcclNoCacheOutPath();
+  FILE* f = std::fopen(path.c_str(), "r");
+  if (f == nullptr) return false;
+  long long v = 0;
+  while (std::fscanf(f, "%lld", &v) == 1) seen->push_back(v);
+  std::fclose(f);
+  std::remove(path.c_str());
+  return true;
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_ListedValues) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_ListedValues", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "RCCL_PARAM_TEST_RNC_LISTED";
+    std::vector<int64_t> seen{rcclParamRcclNoCacheListed()};
+    g_pluginEnv["RCCL_PARAM_TEST_RNC_LISTED"] = "9";
+    seen.push_back(rcclParamRcclNoCacheListed());
+    g_pluginEnv["RCCL_PARAM_TEST_RNC_LISTED"] = "4";
+    seen.push_back(rcclParamRcclNoCacheListed());
+    RcclNoCacheReport(seen);
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{7, 9, 4}), seen);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AllDefaults) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_AllDefaults", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "ALL";
+    RcclNoCacheReport({rcclParamRcclNoCacheAllA(), rcclParamRcclNoCacheAllA(), rcclParamRcclNoCacheAllB()});
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{3, 3, -2}), seen);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasRcclValues) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_AliasRcclValues", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "RCCL_PARAM_TEST_RNC_ALIAS_R";
+    g_pluginEnv["RCCL_PARAM_TEST_RNC_ALIAS_R"] = "8";
+    g_pluginEnv["NCCL_PARAM_TEST_RNC_ALIAS_R"] = "2";
+    std::vector<int64_t> seen{rcclParamRcclNoCacheAliasR()};
+    g_pluginEnv["RCCL_PARAM_TEST_RNC_ALIAS_R"] = "12";
+    seen.push_back(rcclParamRcclNoCacheAliasR());
+    RcclNoCacheReport(seen);
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{8, 12}), seen);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasNcclValues) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_AliasNcclValues", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "NCCL_PARAM_TEST_RNC_ALIAS_N";
+    g_pluginEnv["NCCL_PARAM_TEST_RNC_ALIAS_N"] = "2";
+    std::vector<int64_t> seen{rcclParamRcclNoCacheAliasN()};
+    g_pluginEnv["NCCL_PARAM_TEST_RNC_ALIAS_N"] = "5";
+    seen.push_back(rcclParamRcclNoCacheAliasN());
+    g_pluginEnv.erase("NCCL_PARAM_TEST_RNC_ALIAS_N");
+    seen.push_back(rcclParamRcclNoCacheAliasN());
+    RcclNoCacheReport(seen);
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{2, 5, 6}), seen);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasAllDefaults) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_AliasAllDefaults", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "ALL";
+    RcclNoCacheReport(
+        {rcclParamRcclNoCacheAliasAllA(), rcclParamRcclNoCacheAliasAllA(), rcclParamRcclNoCacheAliasAllB()});
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{12, 12, -4}), seen);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasRcclInitiallyUnset) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_AliasRcclInitiallyUnset", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "RCCL_PARAM_TEST_RNC_ALIAS_RU";
+    std::vector<int64_t> seen{rcclParamRcclNoCacheAliasRu()};
+    g_pluginEnv["RCCL_PARAM_TEST_RNC_ALIAS_RU"] = "9";
+    seen.push_back(rcclParamRcclNoCacheAliasRu());
+    RcclNoCacheReport(seen);
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{6, 9}), seen);
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_AliasNcclSelectedWithRcclValue) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_AliasNcclSelectedWithRcclValue", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "NCCL_PARAM_TEST_RNC_ALIAS_NS";
+    g_pluginEnv["RCCL_PARAM_TEST_RNC_ALIAS_NS"] = "8";
+    std::vector<int64_t> seen{rcclParamRcclNoCacheAliasNs()};
+    g_pluginEnv["RCCL_PARAM_TEST_RNC_ALIAS_NS"] = "10";
+    seen.push_back(rcclParamRcclNoCacheAliasNs());
+    RcclNoCacheReport(seen);
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{8, 10}), seen);
+}
+
+// The fixture's latched NCCL_NO_CACHE list does not name these keys, so they stay cached in-process.
+TEST_F(ParamMicrotest, RcclNoCache_CachedRccl) {
+  g_pluginEnv["RCCL_PARAM_TEST_RNC_CACHED"] = "9";
+  int64_t first = rcclParamRcclNoCacheCached();
+  g_pluginEnv["RCCL_PARAM_TEST_RNC_CACHED"] = "4";
+  EXPECT_EQ((std::vector<int64_t>{9, 9}), (std::vector<int64_t>{first, rcclParamRcclNoCacheCached()}));
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_CachedAliasPrecedence) {
+  g_pluginEnv["RCCL_PARAM_TEST_RNC_CACHED_ALIAS"] = "5";
+  g_pluginEnv["NCCL_PARAM_TEST_RNC_CACHED_ALIAS"] = "3";
+  int64_t first = rcclParamRcclNoCacheCachedAlias();
+  g_pluginEnv["RCCL_PARAM_TEST_RNC_CACHED_ALIAS"] = "1";
+  EXPECT_EQ((std::vector<int64_t>{5, 5}), (std::vector<int64_t>{first, rcclParamRcclNoCacheCachedAlias()}));
+}
+
+TEST_F(ParamMicrotest, RcclNoCache_NcclUncachedControl) {
+  std::remove(RcclNoCacheOutPath().c_str());
+  RUN_ISOLATED_TEST("Param_RcclNoCache_NcclUncachedControl", []() {
+    g_pluginEnv["NCCL_NO_CACHE"] = "NCCL_PARAM_TEST_RNC_NCCL";
+    std::vector<int64_t> seen{ncclParamRcclNoCacheNccl()};
+    g_pluginEnv["NCCL_PARAM_TEST_RNC_NCCL"] = "8";
+    seen.push_back(ncclParamRcclNoCacheNccl());
+    g_pluginEnv["NCCL_PARAM_TEST_RNC_NCCL"] = "1";
+    seen.push_back(ncclParamRcclNoCacheNccl());
+    RcclNoCacheReport(seen);
+  });
+  std::vector<int64_t> seen;
+  ASSERT_TRUE(RcclNoCacheCollect(&seen));
+  EXPECT_EQ((std::vector<int64_t>{3, 8, 1}), seen);
+}
+
 TEST_F(ParamEnvFileMicrotestIsolated, InitEnv_WithoutConfFileOrHomeReadsOnlySystemFiles) {
   RUN_ISOLATED_TEST("Param_InitEnv_EtcOnly", []() {
     g_fopenRedirect["/etc/rccl.conf"] = "/nonexistent/param_test.conf";
