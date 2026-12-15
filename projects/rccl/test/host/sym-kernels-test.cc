@@ -202,6 +202,146 @@ class SymKernelMaskTest : public SymKernelMicrotest {
   void MakeTmaIncapableComm() { SetSymkArch(comm_.get(), "gfx950", 95, /*warpSize=*/64); }
 };
 
+// ---- Average ReduceScatter on narrow types: the rail kernels' per-team partial sum must not be admitted ----
+
+constexpr ncclSymkKernelMask kAvgGuardRailMask = 1ull << ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD |
+                                                 1ull << ncclSymkKernelId_ReduceScatter_RailA2A_LsaLDMC;
+constexpr ncclSymkKernelMask kAvgGuardAgRailMask = 1ull << ncclSymkKernelId_AllGather_RailRing_LsaST |
+                                                   1ull << ncclSymkKernelId_AllGather_RailRing_LsaSTMC;
+constexpr ncclSymkKernelMask kAvgGuardLocalRsMask = 1ull << ncclSymkKernelId_ReduceScatter_LD |
+                                                    1ull << ncclSymkKernelId_ReduceScatter_LDMC |
+                                                    1ull << ncclSymkKernelId_ReduceScatter_LL;
+
+TEST_F(SymKernelMaskTest, AvgGuard_Float16RailRejected) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = 2;  // two 2-rank LSA teams in the 4-rank comm
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  ncclSymkKernelMask f16SumRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat16, /*nElts=*/1024) & kAvgGuardRailMask;
+  ASSERT_EQ(f16SumRail, kAvgGuardRailMask);
+  ncclSymkKernelMask f16AvgRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat16, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  EXPECT_EQ(f16AvgRail, 0u);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_Float8E4RailRejected) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = 2;
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  comm_->compCap = 100;  // fp8 LDMC needs it
+  ncclSymkKernelMask e4m3SumRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat8e4m3, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  ASSERT_EQ(e4m3SumRail, kAvgGuardRailMask);
+  ncclSymkKernelMask e4m3AvgRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat8e4m3, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  EXPECT_EQ(e4m3AvgRail, 0u);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_Float8E5RailRejected) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = 2;
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  comm_->compCap = 100;
+  ncclSymkKernelMask e5m2SumRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat8e5m2, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  ASSERT_EQ(e5m2SumRail, kAvgGuardRailMask);
+  ncclSymkKernelMask e5m2AvgRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat8e5m2, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  EXPECT_EQ(e5m2AvgRail, 0u);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_NarrowSumPreserved) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = 2;
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  comm_->compCap = 100;
+  ncclSymkKernelMask e5m2NarrowSumRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSum, ncclFloat8e5m2, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  EXPECT_EQ(e5m2NarrowSumRail, kAvgGuardRailMask);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_WideAveragePreserved) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = 2;
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  ncclSymkKernelMask f32WideAvgRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat32, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  EXPECT_EQ(f32WideAvgRail, kAvgGuardRailMask);
+  ncclSymkKernelMask bf16WideAvgRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclBfloat16, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  EXPECT_EQ(bf16WideAvgRail, kAvgGuardRailMask);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_OneRankTeamPreserved) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = 1;  // every rank is its own LSA team: no local partial sum
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  ncclSymkKernelMask oneRankTeamF16AvgRail =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat16, /*nElts=*/1024) &
+      kAvgGuardRailMask;
+  EXPECT_EQ(oneRankTeamF16AvgRail, kAvgGuardRailMask);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_AllGatherPreserved) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t) {
+    ncclTeam_t t{};
+    t.nRanks = 2;
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  ncclSymkKernelMask agF16RailBits =
+      ncclSymkMask(comm_.get(), ncclFuncAllGather, ncclDevSumPostDiv, ncclFloat16, /*nElts=*/1024) &
+      kAvgGuardAgRailMask;
+  EXPECT_EQ(agF16RailBits, kAvgGuardAgRailMask);
+}
+
+TEST_F(SymKernelMaskTest, AvgGuard_SingleTeamLocalReductionPreserved) {
+  ScopedHook teamLsa(g_ncclTeamLsa, [](ncclComm_t c) {
+    ncclTeam_t t{};
+    t.nRanks = c->nRanks;  // one LSA team spans the comm: local-only ReduceScatter
+    return t;
+  });
+  ScopedHook loadParam(g_loadParam, SymGinKernelsEnable(1));
+  comm_->symkState.hasLsaMultimem = true;
+  ncclSymkKernelMask localF16AvgBits =
+      ncclSymkMask(comm_.get(), ncclFuncReduceScatter, ncclDevSumPostDiv, ncclFloat16, /*nElts=*/1024) &
+      kAvgGuardLocalRsMask;
+  EXPECT_EQ(localF16AvgBits, kAvgGuardLocalRsMask);
+}
+
 TEST_F(SymKernelMaskTest, JustBelow2GB_LLKernelSurvives) {
   size_t nElts = NEltsForBytes((size_t(2) << 30) - NCCL_SYM_KERNEL_CELL_SIZE);
   ncclSymkKernelMask kmask = ncclSymkMask(comm_.get(), ncclFuncAllReduce, ncclDevSum, kTy, nElts);

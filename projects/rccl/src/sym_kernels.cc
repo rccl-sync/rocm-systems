@@ -914,7 +914,8 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
 
   bool const hasGin = ncclParamSymGinKernelsEnable() != 0 && !comm->symkState.ginBackendUnsupported &&
                       !ginWindowsUnregistered;
-  bool const hasMultipleLsaTeams = ncclTeamLsa(comm).nRanks < comm->nRanks;
+  int const lsaRanks = ncclTeamLsa(comm).nRanks;
+  bool const hasMultipleLsaTeams = lsaRanks < comm->nRanks;
   if (hasMultipleLsaTeams) {
     kmask &= kernelMask_GinCapable | kernelMask_A2A;
     if (!hasGin) kmask &= ~(kernelMask_GinOnly | kernelMask_A2A);
@@ -929,6 +930,13 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
     kmask &= ~kernelMask_A2A;
   }
 
+  // [RCCL] The rail ReduceScatter kernels store each LSA team's partial sum in the user type before the average
+  // divides it, which float16 and fp8 can overflow. A one-rank team has no such partial sum.
+  if (coll == ncclFuncReduceScatter && red == ncclDevSumPostDiv && hasMultipleLsaTeams && lsaRanks > 1 &&
+      (ty == ncclFloat16 || ty == ncclFloat8e4m3 || ty == ncclFloat8e5m2)) {
+    kmask &= ~(1ull << ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD |
+               1ull << ncclSymkKernelId_ReduceScatter_RailA2A_LsaLDMC);
+  }
   if (ncclSymkHierGroups(comm) == 0) kmask &= ~kernelMask_Hier;
   if (red != ncclDevSum || (ty != ncclFloat32 && ty != ncclBfloat16)) {
     kmask &= ~(1ull << ncclSymkKernelId_ReduceScatter_HierLsaLDST | 1ull << ncclSymkKernelId_AllReduce_HierLsaLDST);
