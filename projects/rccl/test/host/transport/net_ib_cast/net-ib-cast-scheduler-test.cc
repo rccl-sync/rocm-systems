@@ -220,14 +220,14 @@ TEST_F(NetIbCastSchedulerMicrotest, InitParms_SplitData_KeepsWrrWhenTheKnobIsOn)
   EXPECT_TRUE(p.doWrr);
 }
 
-// Pins AICOMRCCL-3077; a fix flips this pin.
-TEST_F(NetIbCastSchedulerMicrotest, InitParms_KnownBug_WrrEnableZeroCannotTurnWrrOff) {
+// Disabling WRR in split-data mode must disable weighted selection.
+TEST_F(NetIbCastSchedulerMicrotest, InitParms_WrrEnableZeroTurnsWrrOff) {
   params_["IB_SPLIT_DATA_ON_QPS"] = 1;
   params_["RCCL_IB_QP_SCHED_WRR_ENABLE"] = 0;
   const ncclIbQpSchedParms p = Init();
   EXPECT_TRUE(p.splitData);
-  EXPECT_TRUE(p.wrrEnable);
-  EXPECT_TRUE(p.doWrr);
+  EXPECT_FALSE(p.wrrEnable);
+  EXPECT_FALSE(p.doWrr);
 }
 
 class NetIbCastSchedulerLogMicrotest : public NetIbCastSchedulerMicrotest {
@@ -620,7 +620,7 @@ TEST_F(NetIbCastSchedulerNqpsMicrotest, EffectiveNqps_SingleQpComm_UsesIt) {
   EXPECT_FALSE(wrr);
 }
 
-TEST_F(NetIbCastSchedulerNqpsMicrotest, EffectiveNqps_SplitData_SplitsOnlyFromTheMinimum) {
+TEST_F(NetIbCastSchedulerNqpsMicrotest, EffectiveNqps_SplitData_SplitsAtMinimumOtherwiseRotates) {
   req_.desc.parms.splitData = true;
   req_.desc.parms.splitDataMin = 1000;
   req_.send.size = 1500;
@@ -633,7 +633,7 @@ TEST_F(NetIbCastSchedulerNqpsMicrotest, EffectiveNqps_SplitData_SplitsOnlyFromTh
 
   req_.send.size = 1499;
   EXPECT_EQ(Pick(&start, &wrr), 1);
-  EXPECT_EQ(start, 2);
+  EXPECT_EQ(start, 0);
   EXPECT_FALSE(wrr);
 }
 
@@ -654,12 +654,12 @@ TEST_F(NetIbCastSchedulerNqpsMicrotest, EffectiveNqps_Wrr_SpendsTokensRoundRobin
   EXPECT_EQ(picks, (std::vector<int>{0, 2, 0, 2, 0}));
 }
 
-TEST_F(NetIbCastSchedulerNqpsMicrotest, EffectiveNqps_WrrBeforeFirstUpdate_StaysOnTheCommQp) {
+TEST_F(NetIbCastSchedulerNqpsMicrotest, EffectiveNqps_WrrBeforeFirstUpdate_UsesRequestQp) {
   req_.desc.parms.doWrr = true;
   int start = -1;
   bool wrr = true;
   EXPECT_EQ(Pick(&start, &wrr), 1);
-  EXPECT_EQ(start, 2);
+  EXPECT_EQ(start, 0);
   EXPECT_FALSE(wrr);
 }
 
@@ -861,6 +861,143 @@ TEST_F(NetIbCastSchedulerTxMicrotest, ResiliencyInspect_NeedsAContextAndCopiesIt
   res->ndevs = NCCL_IB_MAX_DEVS_PER_NIC + 2;
   ASSERT_EQ(ncclIbCastGetResiliencyState(comm_.get(), &out), ncclSuccess);
   EXPECT_EQ(out.ndevs, NCCL_IB_MAX_DEVS_PER_NIC + 2);
+}
+
+
+TEST_F(NetIbCastSchedulerMicrotest, WrrRepair_DisableInSplitMode) {
+  params_["RCCL_IB_QP_SCHED_ENABLE"] = 1;
+  params_["IB_SPLIT_DATA_ON_QPS"] = 1;
+  params_["RCCL_IB_QP_SCHED_WRR_ENABLE"] = 0;
+  params_["RCCL_IB_QP_SCHED_SPLIT_DATA_MIN"] = 2048;
+  const ncclIbQpSchedParms p = Init();
+  ASSERT_EQ(p.splitDataMin, 2048u);
+  EXPECT_EQ((std::vector<bool>{bool(p.enable), bool(p.splitData), bool(p.wrrEnable), bool(p.doWrr)}), (std::vector<bool>{true, true, false, false}));
+}
+
+TEST_F(NetIbCastSchedulerMicrotest, WrrRepair_EnabledInSplitMode) {
+  params_["IB_SPLIT_DATA_ON_QPS"] = 1;
+  params_["RCCL_IB_QP_SCHED_WRR_ENABLE"] = 1;
+  params_["RCCL_IB_QP_SCHED_UPDATE_INTERVAL"] = 100;
+  const ncclIbQpSchedParms p = Init();
+  ASSERT_EQ(p.updateInterval, 100 * NSEC_PER_USEC);
+  EXPECT_EQ((std::vector<bool>{bool(p.enable), bool(p.splitData), bool(p.wrrEnable), bool(p.doWrr)}), (std::vector<bool>{true, true, true, true}));
+}
+
+TEST_F(NetIbCastSchedulerMicrotest, WrrRepair_NoSplitRetainsWrr) {
+  params_["IB_SPLIT_DATA_ON_QPS"] = 0;
+  params_["RCCL_IB_QP_SCHED_WRR_ENABLE"] = 0;
+  const ncclIbQpSchedParms p = Init();
+  EXPECT_EQ((std::vector<bool>{bool(p.enable), bool(p.splitData), bool(p.doWrr)}), (std::vector<bool>{true, false, true}));
+}
+
+// Before the first RTT update, small sends rotate by request id; the table stays unarmed.
+TEST_F(NetIbCastSchedulerNqpsMicrotest, WrrRepair_StartupVisitsEveryQp) {
+  req_.desc.parms.doWrr = true;
+  ASSERT_FALSE(base().qpTxSchedInit);
+  ASSERT_EQ(base().rrQpTxSched.activeTokens.totTokens, 0);
+  ASSERT_EQ(base().rrQpTxSched.qpIndex, 0);
+  std::vector<int> seen;
+  for (int id = 10; id < 16; id++) {
+    req_.id = id;
+    int start = -1;
+    bool wrr = true;
+    seen.push_back(Pick(&start, &wrr));
+    seen.push_back(start);
+    seen.push_back(wrr ? 1 : 0);
+  }
+  seen.push_back(base().qpTxSchedInit ? 1 : 0);
+  seen.push_back(base().rrQpTxSched.activeTokens.totTokens);
+  seen.push_back(base().rrQpTxSched.qpIndex);
+  EXPECT_EQ(seen, (std::vector<int>{1, 1, 0, 1, 2, 0, 1, 0, 0, 1, 1, 0, 1, 2, 0, 1, 0, 0, 0, 0, 0}));
+}
+
+// WRR disabled with an armed table: small sends rotate by id and leave every token and the cursor alone.
+TEST_F(NetIbCastSchedulerNqpsMicrotest, WrrRepair_DisabledWrrSmallSendsRotate) {
+  req_.desc.parms.splitData = true;
+  req_.desc.parms.splitDataMin = 1000;
+  req_.desc.parms.doWrr = false;
+  req_.send.size = 100;
+  const int tokens[] = {3, 2, 4};
+  ASSERT_EQ(ncclIbCastSetTokens(comm_.get(), tokens, 3), ncclSuccess);
+  base().rrQpTxSched.qpIndex = 1;
+  ASSERT_TRUE(base().qpTxSchedInit);
+  ASSERT_EQ(base().rrQpTxSched.activeTokens.totTokens, 9);
+  std::vector<int> seen;
+  for (int id = 20; id < 23; id++) {
+    req_.id = id;
+    int start = -1;
+    bool wrr = true;
+    seen.push_back(Pick(&start, &wrr));
+    seen.push_back(start);
+    seen.push_back(wrr ? 1 : 0);
+  }
+  for (int qp = 0; qp < 3; qp++) seen.push_back(base().rrQpTxSched.activeTokens.qpTokens[qp]);
+  seen.push_back(base().rrQpTxSched.activeTokens.totTokens);
+  seen.push_back(base().rrQpTxSched.qpIndex);
+  EXPECT_EQ(seen, (std::vector<int>{1, 2, 0, 1, 0, 0, 1, 1, 0, 3, 2, 4, 9, 1}));
+}
+
+// Ids 3 and 4 differ from the comm QP (2), so a large send must not pick up the id rotation.
+TEST_F(NetIbCastSchedulerNqpsMicrotest, WrrRepair_LargeSendsStillSplit) {
+  req_.desc.parms.splitData = true;
+  req_.desc.parms.splitDataMin = 1000;
+  req_.desc.parms.doWrr = false;
+  req_.send.size = 3000;
+  std::vector<int> seen;
+  for (int id : {3, 4}) {
+    req_.id = id;
+    int start = -1;
+    bool wrr = true;
+    seen.push_back(Pick(&start, &wrr));
+    seen.push_back(start);
+    seen.push_back(wrr ? 1 : 0);
+  }
+  EXPECT_EQ(seen, (std::vector<int>{3, 2, 0, 3, 2, 0}));
+}
+
+TEST_F(NetIbCastSchedulerNqpsMicrotest, WrrRepair_InitializedWrrSpendsTokens) {
+  req_.desc.parms.doWrr = true;
+  const int tokens[] = {1, 1, 1};
+  ASSERT_EQ(ncclIbCastSetTokens(comm_.get(), tokens, 3), ncclSuccess);
+  ASSERT_TRUE(base().qpTxSchedInit);
+  std::vector<int> seen;
+  for (int id = 1; id < 4; id++) {
+    req_.id = id;
+    int start = -1;
+    bool wrr = false;
+    seen.push_back(Pick(&start, &wrr));
+    seen.push_back(start);
+    seen.push_back(wrr ? 1 : 0);
+  }
+  seen.push_back(base().rrQpTxSched.activeTokens.totTokens);
+  seen.push_back(base().rrQpTxSched.qpIndex);
+  EXPECT_EQ(seen, (std::vector<int>{1, 0, 1, 1, 1, 1, 1, 2, 1, 0, 0}));
+}
+
+TEST_F(NetIbCastSchedulerNqpsMicrotest, WrrRepair_DisabledSchedulerKeepsQpCount) {
+  req_.desc.parms.enable = false;
+  req_.desc.parms.doWrr = false;
+  base().splitDataOnQps = 0;
+  base().nDataQps = 2;
+  req_.id = 4;
+  int start = -1;
+  bool wrr = true;
+  const int n = Pick(&start, &wrr);
+  EXPECT_EQ((std::vector<int>{n, start, wrr ? 1 : 0}), (std::vector<int>{2, 1, 0}));
+}
+
+TEST_F(NetIbCastSchedulerNqpsMicrotest, WrrRepair_SingleQpUnchanged) {
+  base().nqps = 1;
+  base().qpIndex = 0;
+  req_.desc.parms.splitData = true;
+  req_.desc.parms.splitDataMin = 1000;
+  req_.desc.parms.doWrr = false;
+  req_.send.size = 10;
+  req_.id = 5;
+  int start = -1;
+  bool wrr = true;
+  const int n = Pick(&start, &wrr);
+  EXPECT_EQ((std::vector<int>{n, start, wrr ? 1 : 0}), (std::vector<int>{1, 0, 0}));
 }
 
 }  // namespace
