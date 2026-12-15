@@ -1114,6 +1114,232 @@ class NetSocketAcceptMicrotest : public NetSocketMicrotest {
   void ForgetStagedSocket() { lComm_->stage.sock = nullptr; }
 };
 
+TEST_F(NetSocketAcceptMicrotest, StageRepair_InvalidIndexResetsStage) {
+  MakeListenComm(2, 1);
+  g_sock.acceptIndices = {0, 5};
+  int firstFd = g_sock.nextFd;
+  void* recvComm = this;
+
+  ncclResult_t invalidRet = Accept(&recvComm);
+
+  EXPECT_TRUE(g_sock.acceptIndices.empty());
+  std::vector<int> invalidClosed = g_sock.closed;
+  std::sort(invalidClosed.begin(), invalidClosed.end());
+  auto invalidObserved = std::make_tuple(invalidRet, recvComm, invalidClosed, lComm_->stage.state,
+                                         static_cast<int>(lComm_->stage.iteration), lComm_->stage.sock,
+                                         lComm_->stage.comm);
+  auto invalidExpected = std::make_tuple(ncclInternalError, static_cast<void*>(nullptr),
+                                         std::vector<int>{firstFd, firstFd + 1}, ncclNetSocketCommStateStart, 0,
+                                         static_cast<ncclSocket*>(nullptr), static_cast<ncclNetSocketComm*>(nullptr));
+  ForgetStagedSocket();
+  EXPECT_EQ(invalidObserved, invalidExpected);
+}
+
+TEST_F(NetSocketAcceptMicrotest, StageRepair_DuplicateIndexResetsStage) {
+  MakeListenComm(2, 1);
+  g_sock.acceptIndices = {2, 0, 2};
+  int firstFd = g_sock.nextFd;
+  void* recvComm = this;
+
+  ncclResult_t duplicateRet = Accept(&recvComm);
+
+  EXPECT_TRUE(g_sock.acceptIndices.empty());
+  std::vector<int> duplicateClosed = g_sock.closed;
+  std::sort(duplicateClosed.begin(), duplicateClosed.end());
+  auto duplicateObserved = std::make_tuple(duplicateRet, recvComm, duplicateClosed, lComm_->stage.state,
+                                           static_cast<int>(lComm_->stage.iteration), lComm_->stage.sock,
+                                           lComm_->stage.comm);
+  auto duplicateExpected = std::make_tuple(ncclInternalError, static_cast<void*>(nullptr),
+                                           std::vector<int>{firstFd, firstFd + 1, firstFd + 2},
+                                           ncclNetSocketCommStateStart, 0, static_cast<ncclSocket*>(nullptr),
+                                           static_cast<ncclNetSocketComm*>(nullptr));
+  ForgetStagedSocket();
+  EXPECT_EQ(duplicateObserved, duplicateExpected);
+}
+
+TEST_F(NetSocketAcceptMicrotest, StageRepair_InvalidIndexAllowsFreshHandshake) {
+  MakeListenComm(1, 1);
+  g_sock.acceptIndices = {0, 9};
+  int firstFd = g_sock.nextFd;
+  void* recvComm = this;
+  ASSERT_EQ(Accept(&recvComm), ncclInternalError);
+  ASSERT_EQ(recvComm, nullptr);
+  ASSERT_TRUE(g_sock.acceptIndices.empty());
+
+  // Retry only from a reset stage so a stale stage is never resumed.
+  bool invalidRetried = lComm_->stage.state == ncclNetSocketCommStateStart && lComm_->stage.sock == nullptr &&
+                        lComm_->stage.comm == nullptr;
+  ForgetStagedSocket();
+  ncclResult_t invalidRetryRet = ncclInternalError;
+  int invalidRetryCtrlFd = -1;
+  int invalidRetryDataFd = -1;
+  if (invalidRetried) {
+    g_sock.acceptIndices = {1, 0};
+    invalidRetryRet = Accept(&recvComm);
+    if (recvComm != nullptr) {
+      Track(recvComm);
+      auto* retryComm = static_cast<ncclNetSocketComm*>(recvComm);
+      invalidRetryCtrlFd = retryComm->ctrlSock.socketDescriptor;
+      invalidRetryDataFd = retryComm->socks[0].socketDescriptor;
+    }
+  }
+  std::vector<int> invalidRetryClosed = g_sock.closed;
+  std::sort(invalidRetryClosed.begin(), invalidRetryClosed.end());
+
+  auto invalidRetryObserved = std::make_tuple(invalidRetried, invalidRetryRet, invalidRetryCtrlFd,
+                                              invalidRetryDataFd, invalidRetryClosed);
+  auto invalidRetryExpected = std::make_tuple(true, ncclSuccess, firstFd + 2, firstFd + 3,
+                                              std::vector<int>{firstFd, firstFd + 1});
+  EXPECT_EQ(invalidRetryObserved, invalidRetryExpected);
+}
+
+TEST_F(NetSocketAcceptMicrotest, StageRepair_DuplicateIndexAllowsFreshHandshake) {
+  MakeListenComm(2, 1);
+  g_sock.acceptIndices = {1, 1};
+  int firstFd = g_sock.nextFd;
+  void* recvComm = this;
+  ASSERT_EQ(Accept(&recvComm), ncclInternalError);
+  ASSERT_EQ(recvComm, nullptr);
+  ASSERT_TRUE(g_sock.acceptIndices.empty());
+
+  // Retry only from a reset stage so a stale stage is never resumed.
+  bool duplicateRetried = lComm_->stage.state == ncclNetSocketCommStateStart && lComm_->stage.sock == nullptr &&
+                          lComm_->stage.comm == nullptr;
+  ForgetStagedSocket();
+  ncclResult_t duplicateRetryRet = ncclInternalError;
+  int duplicateRetryCtrlFd = -1;
+  int duplicateRetrySock0Fd = -1;
+  int duplicateRetrySock1Fd = -1;
+  if (duplicateRetried) {
+    g_sock.acceptIndices = {2, 0, 1};
+    duplicateRetryRet = Accept(&recvComm);
+    if (recvComm != nullptr) {
+      Track(recvComm);
+      auto* retryComm = static_cast<ncclNetSocketComm*>(recvComm);
+      duplicateRetryCtrlFd = retryComm->ctrlSock.socketDescriptor;
+      duplicateRetrySock0Fd = retryComm->socks[0].socketDescriptor;
+      duplicateRetrySock1Fd = retryComm->socks[1].socketDescriptor;
+    }
+  }
+  std::vector<int> duplicateRetryClosed = g_sock.closed;
+  std::sort(duplicateRetryClosed.begin(), duplicateRetryClosed.end());
+
+  auto duplicateRetryObserved = std::make_tuple(duplicateRetried, duplicateRetryRet, duplicateRetryCtrlFd,
+                                                duplicateRetrySock0Fd, duplicateRetrySock1Fd, duplicateRetryClosed);
+  auto duplicateRetryExpected = std::make_tuple(true, ncclSuccess, firstFd + 2, firstFd + 3, firstFd + 4,
+                                                std::vector<int>{firstFd, firstFd + 1});
+  EXPECT_EQ(duplicateRetryObserved, duplicateRetryExpected);
+}
+
+TEST_F(NetSocketAcceptMicrotest, StageRepair_HealthyOutOfOrderHandshake) {
+  MakeListenComm(3, 1);
+  g_sock.acceptIndices = {1, 3, 2, 0};
+  int firstFd = g_sock.nextFd;
+  void* recvComm = this;
+
+  ncclResult_t outOfOrderRet = Accept(&recvComm);
+
+  ASSERT_NE(recvComm, nullptr);
+  Track(recvComm);
+  EXPECT_TRUE(g_sock.acceptIndices.empty());
+  auto* outOfOrderComm = static_cast<ncclNetSocketComm*>(recvComm);
+  EXPECT_NE(outOfOrderComm->inlineData, nullptr);
+  auto outOfOrderObserved = std::make_tuple(
+      outOfOrderRet, outOfOrderComm->ctrlSock.socketDescriptor, outOfOrderComm->socks[0].socketDescriptor,
+      outOfOrderComm->socks[1].socketDescriptor, outOfOrderComm->socks[2].socketDescriptor, g_sock.closed,
+      lComm_->stage.state, static_cast<int>(lComm_->stage.iteration), lComm_->stage.sock, lComm_->stage.comm);
+  auto outOfOrderExpected = std::make_tuple(ncclSuccess, firstFd + 1, firstFd + 3, firstFd, firstFd + 2,
+                                            std::vector<int>{}, ncclNetSocketCommStateStart, 0,
+                                            static_cast<ncclSocket*>(nullptr), static_cast<ncclNetSocketComm*>(nullptr));
+  EXPECT_EQ(outOfOrderObserved, outOfOrderExpected);
+}
+
+TEST_F(NetSocketAcceptMicrotest, StageRepair_HealthySecondHandshake) {
+  MakeListenComm(1, 1);
+  int firstFd = g_sock.nextFd;
+  g_sock.acceptIndices = {0, 1};
+  void* firstComm = nullptr;
+  ASSERT_EQ(Accept(&firstComm), ncclSuccess);
+  ASSERT_NE(firstComm, nullptr);
+  Track(firstComm);
+  ASSERT_TRUE(g_sock.acceptIndices.empty());
+
+  g_sock.acceptIndices = {1, 0};
+  void* secondComm = nullptr;
+  ncclResult_t secondRet = Accept(&secondComm);
+
+  ASSERT_NE(secondComm, nullptr);
+  ASSERT_NE(secondComm, firstComm);
+  Track(secondComm);
+  EXPECT_TRUE(g_sock.acceptIndices.empty());
+  auto* first = static_cast<ncclNetSocketComm*>(firstComm);
+  auto* second = static_cast<ncclNetSocketComm*>(secondComm);
+  auto secondHandshakeObserved =
+      std::make_tuple(secondRet, first->ctrlSock.socketDescriptor, first->socks[0].socketDescriptor,
+                      second->ctrlSock.socketDescriptor, second->socks[0].socketDescriptor, g_sock.closed);
+  auto secondHandshakeExpected =
+      std::make_tuple(ncclSuccess, firstFd + 1, firstFd, firstFd + 2, firstFd + 3, std::vector<int>{});
+  EXPECT_EQ(secondHandshakeObserved, secondHandshakeExpected);
+}
+
+TEST_F(NetSocketAcceptMicrotest, StageRepair_NotReadyPreservesPartialState) {
+  MakeListenComm(1, 1);
+  g_sock.acceptIndices = {0, 1};
+  int firstFd = g_sock.nextFd;
+  ScopedHook ready(g_ncclSocketReady, NotReadyOnCall(1));
+  void* recvComm = this;
+
+  ncclResult_t notReadyRet = Accept(&recvComm);
+
+  ASSERT_NE(lComm_->stage.sock, nullptr);
+  ASSERT_NE(lComm_->stage.comm, nullptr);
+  auto notReadyObserved = std::make_tuple(notReadyRet, recvComm, lComm_->stage.state,
+                                          static_cast<int>(lComm_->stage.iteration),
+                                          lComm_->stage.sock->socketDescriptor,
+                                          lComm_->stage.comm->socks[0].socketDescriptor, g_sock.closed);
+  auto notReadyExpected = std::make_tuple(ncclSuccess, static_cast<void*>(nullptr), ncclNetSocketCommStateAccept, 1,
+                                          firstFd + 1, firstFd, std::vector<int>{});
+  EXPECT_EQ(notReadyObserved, notReadyExpected);
+
+  ASSERT_EQ(Accept(&recvComm), ncclSuccess);
+  ASSERT_NE(recvComm, nullptr);
+  Track(recvComm);
+  auto* notReadyResumed = static_cast<ncclNetSocketComm*>(recvComm);
+  EXPECT_EQ(notReadyResumed->ctrlSock.socketDescriptor, firstFd + 1);
+  EXPECT_EQ(notReadyResumed->socks[0].socketDescriptor, firstFd);
+  EXPECT_EQ(lComm_->stage.comm, nullptr);
+  EXPECT_TRUE(g_sock.closed.empty());
+}
+
+TEST_F(NetSocketAcceptMicrotest, StageRepair_MissingIndexPreservesPartialState) {
+  MakeListenComm(1, 1);
+  g_sock.acceptIndices = {1};
+  int firstFd = g_sock.nextFd;
+  void* recvComm = this;
+
+  ncclResult_t missingRet = Accept(&recvComm);
+
+  ASSERT_NE(lComm_->stage.sock, nullptr);
+  ASSERT_NE(lComm_->stage.comm, nullptr);
+  auto missingObserved = std::make_tuple(missingRet, recvComm, lComm_->stage.state,
+                                         static_cast<int>(lComm_->stage.iteration),
+                                         lComm_->stage.sock->socketDescriptor,
+                                         lComm_->stage.comm->ctrlSock.socketDescriptor, g_sock.closed);
+  auto missingExpected = std::make_tuple(ncclSuccess, static_cast<void*>(nullptr), ncclNetSocketCommStateRecv, 1,
+                                         firstFd + 1, firstFd, std::vector<int>{});
+  EXPECT_EQ(missingObserved, missingExpected);
+
+  QueueInbound(firstFd + 1, std::string(1, '\0'));
+  ASSERT_EQ(Accept(&recvComm), ncclSuccess);
+  ASSERT_NE(recvComm, nullptr);
+  Track(recvComm);
+  auto* missingResumed = static_cast<ncclNetSocketComm*>(recvComm);
+  EXPECT_EQ(missingResumed->ctrlSock.socketDescriptor, firstFd);
+  EXPECT_EQ(missingResumed->socks[0].socketDescriptor, firstFd + 1);
+  EXPECT_EQ(lComm_->stage.comm, nullptr);
+  EXPECT_TRUE(g_sock.closed.empty());
+}
+
 TEST_F(NetSocketAcceptMicrotest, Accept_PeerSendsIndices_PlacesEachConnectionAndReturnsConfiguredComm) {
   MakeListenComm(2, 1);
   ScopedHook device(g_hipGetDevice, [](int* dev) {
@@ -1260,7 +1486,7 @@ TEST_F(NetSocketAcceptMicrotest, DISABLED_Accept_AfterRejectedIndex_StartsNewHan
   Track(recvComm);
 }
 
-TEST_F(NetSocketAcceptMicrotest, Accept_DuplicateIndex_ClosesDuplicateKeepsFirstAndReturnsInternalError) {
+TEST_F(NetSocketAcceptMicrotest, Accept_DuplicateIndex_ClosesPartialHandshakeAndReturnsInternalError) {
   MakeListenComm(1, 1);
   g_sock.acceptIndices = {0, 0};
   int firstFd = g_sock.nextFd;
@@ -1269,8 +1495,10 @@ TEST_F(NetSocketAcceptMicrotest, Accept_DuplicateIndex_ClosesDuplicateKeepsFirst
   EXPECT_EQ(Accept(&recvComm), ncclInternalError);
 
   EXPECT_EQ(recvComm, nullptr);
-  EXPECT_EQ(g_sock.closed, std::vector<int>{firstFd + 1});
-  EXPECT_EQ(lComm_->stage.comm->socks[0].socketDescriptor, firstFd);
+  auto closed = g_sock.closed;
+  if (closed.size() == 2 && closed[0] > closed[1]) std::swap(closed[0], closed[1]);
+  EXPECT_EQ(closed, (std::vector<int>{firstFd, firstFd + 1}));
+  EXPECT_EQ(lComm_->stage.comm, nullptr);
   ForgetStagedSocket();
 }
 

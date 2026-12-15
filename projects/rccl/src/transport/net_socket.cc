@@ -431,6 +431,16 @@ ncclResult_t ncclNetSocketAccept(void* listenComm, void** recvComm, ncclNetDevic
       WARN("NET/Socket : peer sent invalid or duplicate socket index %d (nSocks %d)", sendSockIdx, rComm->nSocks);
       (void)ncclSocketClose(sock);
       free(sock);
+      // Drop the whole partial handshake so the next accept starts fresh.
+      if (rComm->ctrlSock.state == ncclSocketStateReady) (void)ncclSocketClose(&rComm->ctrlSock);
+      for (int s = 0; s < rComm->nSocks; s++) {
+        if (rComm->socks[s].state == ncclSocketStateReady) (void)ncclSocketClose(&rComm->socks[s]);
+      }
+      delete rComm;
+      stage->state = ncclNetSocketCommStateStart;
+      stage->iteration = 0;
+      stage->sock = NULL;
+      stage->comm = NULL;
       return ncclInternalError;
     }
     ncclSocketMove(slot, sock);
