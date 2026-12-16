@@ -399,4 +399,172 @@ TEST_F(NetIbRegMicrotest, DeregMrInternal_UnknownMrReturnsInternalError) {
   EXPECT_EQ(ncclIbDeregMrInternal(&base, &mr), ncclInternalError);
 }
 
+
+// Registers four one-page ranges two pages apart, so the cache holds them in address order.
+void RegisterFourRanges(ncclIbNetCommDevBase* base, unsigned char* storage, size_t page, ibv_mr* (&handles)[4]) {
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(ncclIbRegMrDmaBufInternal2(base, storage + 2 * i * page, 1, NCCL_PTR_HOST, 0, -1, 0, &handles[i]),
+              ncclSuccess);
+  }
+}
+
+TEST_F(NetIbRegMicrotest, CacheRepair_RemoveFirstReusesSurvivors) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int regs = 0;
+  int deregs = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    *out = &mrs[regs++];
+    return ncclSuccess;
+  });
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  ibv_mr* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourRanges(&base, storage.get(), page, handles));
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, handles[0]), ncclSuccess);
+  ibv_mr* secondAfterFirstGone = nullptr;
+  ibv_mr* thirdAfterFirstGone = nullptr;
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * page, 1, NCCL_PTR_HOST, 0, -1, 0,
+                                       &secondAfterFirstGone),
+            ncclSuccess);
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 4 * page, 1, NCCL_PTR_HOST, 0, -1, 0,
+                                       &thirdAfterFirstGone),
+            ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(regs, deregs, secondAfterFirstGone, thirdAfterFirstGone, cache.population, cache.slots[0].refs, cache.slots[1].refs), std::make_tuple(4, 1, &mrs[1], &mrs[2], 3, 2, 2));
+
+  for (ibv_mr* mr : {handles[1], handles[2], handles[3], secondAfterFirstGone, thirdAfterFirstGone}) {
+    EXPECT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(deregs, regs);
+}
+
+TEST_F(NetIbRegMicrotest, CacheRepair_RemoveMiddleReusesSurvivors) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int regs = 0;
+  int deregs = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    *out = &mrs[regs++];
+    return ncclSuccess;
+  });
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  ibv_mr* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourRanges(&base, storage.get(), page, handles));
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, handles[1]), ncclSuccess);
+  ibv_mr* thirdAfterMiddleGone = nullptr;
+  ibv_mr* lastAfterMiddleGone = nullptr;
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 4 * page, 1, NCCL_PTR_HOST, 0, -1, 0,
+                                       &thirdAfterMiddleGone),
+            ncclSuccess);
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 6 * page, 1, NCCL_PTR_HOST, 0, -1, 0,
+                                       &lastAfterMiddleGone),
+            ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(regs, deregs, thirdAfterMiddleGone, lastAfterMiddleGone, cache.population, cache.slots[1].refs, cache.slots[2].refs), std::make_tuple(4, 1, &mrs[2], &mrs[3], 3, 2, 2));
+
+  for (ibv_mr* mr : {handles[0], handles[2], handles[3], thirdAfterMiddleGone, lastAfterMiddleGone}) {
+    EXPECT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(deregs, regs);
+}
+
+TEST_F(NetIbRegMicrotest, CacheRepair_RemoveLastPreservesSurvivors) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int regs = 0;
+  int deregs = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    *out = &mrs[regs++];
+    return ncclSuccess;
+  });
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  ibv_mr* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourRanges(&base, storage.get(), page, handles));
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, handles[3]), ncclSuccess);
+  ibv_mr* secondAfterLastGone = nullptr;
+  ibv_mr* thirdAfterLastGone = nullptr;
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * page, 1, NCCL_PTR_HOST, 0, -1, 0,
+                                       &secondAfterLastGone),
+            ncclSuccess);
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 4 * page, 1, NCCL_PTR_HOST, 0, -1, 0,
+                                       &thirdAfterLastGone),
+            ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(regs, deregs, secondAfterLastGone, thirdAfterLastGone, cache.population, cache.slots[1].refs, cache.slots[2].refs), std::make_tuple(4, 1, &mrs[1], &mrs[2], 3, 2, 2));
+
+  for (ibv_mr* mr : {handles[0], handles[1], handles[2], secondAfterLastGone, thirdAfterLastGone}) {
+    EXPECT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(deregs, regs);
+}
+
+TEST_F(NetIbRegMicrotest, CacheRepair_ReferenceReleasePreservesLiveMr) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::unique_ptr<unsigned char, decltype(&std::free)> storage(
+      static_cast<unsigned char*>(std::aligned_alloc(page, 8 * page)), &std::free);
+  ASSERT_NE(storage, nullptr);
+  auto base = MakeDevBase();
+  auto& cache = ncclIbDevs[0].mrCache;
+  ibv_mr mrs[8]{};
+  int regs = 0;
+  int deregs = 0;
+  ScopedHook reg(g_ibvRegMr, [&](ibv_mr** out, ibv_pd*, void*, size_t, int) {
+    *out = &mrs[regs++];
+    return ncclSuccess;
+  });
+  ScopedHook dereg(g_ibvDeregMr, [&deregs](ibv_mr*) {
+    ++deregs;
+    return ncclSuccess;
+  });
+  ibv_mr* handles[4] = {};
+  ASSERT_NO_FATAL_FAILURE(RegisterFourRanges(&base, storage.get(), page, handles));
+  ibv_mr* sharedSecond = nullptr;
+  ibv_mr* thirdWhileSecondLive = nullptr;
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 2 * page, 1, NCCL_PTR_HOST, 0, -1, 0, &sharedSecond),
+            ncclSuccess);
+  ASSERT_EQ(ncclIbDeregMrInternal(&base, sharedSecond), ncclSuccess);
+  ASSERT_EQ(ncclIbRegMrDmaBufInternal2(&base, storage.get() + 4 * page, 1, NCCL_PTR_HOST, 0, -1, 0,
+                                       &thirdWhileSecondLive),
+            ncclSuccess);
+
+  EXPECT_EQ(std::make_tuple(regs, deregs, sharedSecond, thirdWhileSecondLive, cache.population, cache.slots[1].mr, cache.slots[1].refs, cache.slots[2].refs), std::make_tuple(4, 0, &mrs[1], &mrs[2], 4, &mrs[1], 1, 2));
+
+  for (ibv_mr* mr : {handles[0], handles[1], handles[2], handles[3], thirdWhileSecondLive}) {
+    EXPECT_EQ(ncclIbDeregMrInternal(&base, mr), ncclSuccess);
+  }
+  EXPECT_EQ(cache.population, 0);
+  EXPECT_EQ(cache.slots, nullptr);
+  EXPECT_EQ(deregs, regs);
+}
+
 }  // namespace
