@@ -1,0 +1,5 @@
+Added host-only unit tests for receive-side RMA socket signal updates. When an iPut carries a signal, the receiver resolves the signal target on a CUDA memory region. For an ADD operation it uses the full 64-bit wire signalValue as the delta; for an INC operation the delta is 1. On payload completion it reads the 64-bit signal word through the GDRCopy mapping, adds the delta modulo 2^64, and writes the same 8 bytes back. It then releases the region reference and resets the receiver.
+
+The new tests use 64-bit unsigned signal words. One test uses an ADD delta larger than UINT32_MAX together with a value that carries across the 32-bit boundary. It checks the complete 64-bit result and that neighbouring bytes in the mapping and the device-side buffer are left untouched. A separate test checks wraparound past UINT64_MAX using small ADD and INC deltas.
+
+Limits: GDRCopy reads and writes are emulated by the existing host fakes. The tests do not cover real BAR mappings, write-combining fence behaviour, device-side visibility, or concurrent signal updates. Host-VA signal targets are rejected by the implementation and are not exercised here.
