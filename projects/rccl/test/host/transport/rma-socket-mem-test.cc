@@ -398,4 +398,35 @@ TEST_F(RmaSocketMemMicrotest, RegMrSymDmaBuf_AlwaysReportsUnsupported) {
             ncclInvalidUsage);
 }
 
+
+TEST_F(RmaSocketMemMicrotest, Boundary_EmptyAtEnd) {
+  std::array<unsigned char, 16> data{};
+  std::array<unsigned char, 32> bar{};
+  ncclRmaSocketProxyMrHandle handle{};
+  handle.data = data.data();
+  handle.size = data.size();
+  handle.gdr.mapped = 1;
+  handle.gdr.barPtr = bar.data() + 8;
+  void* result = reinterpret_cast<void*>(0x1);
+
+  EXPECT_EQ(ncclRmaSocketProxyGdrPtr(&handle, data.data() + data.size(), 0, &result), ncclSuccess);
+  EXPECT_EQ(result, bar.data() + 8 + data.size());
+}
+
+TEST_F(RmaSocketMemMicrotest, Boundary_OneByteAtEndIsRejectedAndClearsOutput) {
+  std::array<unsigned char, 12> data{};
+  std::array<unsigned char, 12> bar{};
+  ncclRmaSocketProxyMrHandle handle{};
+  handle.data = data.data();
+  handle.size = data.size();
+  handle.gdr.mapped = 1;
+  handle.gdr.barPtr = bar.data();
+  void* result = reinterpret_cast<void*>(0x1);
+
+  EXPECT_EQ(ncclRmaSocketProxyGdrPtr(&handle, data.data() + data.size(), 1, &result), ncclInvalidArgument);
+  EXPECT_EQ(result, nullptr);
+  EXPECT_EQ(ncclRmaSocketProxyGdrPtr(&handle, data.data() + data.size() - 1, 1, &result), ncclSuccess);
+  EXPECT_EQ(result, bar.data() + data.size() - 1);
+}
+
 }  // namespace
