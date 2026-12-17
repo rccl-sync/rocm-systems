@@ -3969,15 +3969,15 @@ TEST_F(TaskPostTuningMicrotest, LegacyRecordAlgoNeedConnect_CallerNeedsConnect_K
 }
 
 // enqueue.cc:759-760 connects PAT on demand with runtimeConn off; the rearch guard at :688 dropped that disjunct.
-TEST_F(TaskPostTuningMicrotest, LegacyRecordAlgoNeedConnect_PatWithoutARuntimeConnection_CurrentlyRecordsNothing) {
+TEST_F(TaskPostTuningMicrotest, LegacyRecordAlgoNeedConnect_PatWithoutARuntimeConnection_RecordsPatOnFirstUse) {
   TaskPostTuning_AlgoConnect connect;
   connect.comm()->runtimeConn = false;
 
   ASSERT_EQ(ncclSuccess, connect.Run(NCCL_ALGO_PAT, kRegistrationNeedsConnect));
 
-  EXPECT_TRUE(TaskPostTuning_FlagsSetExactly(connect.requested(), {}));
-  EXPECT_TRUE(TaskPostTuning_FlagsSetExactly(connect.initialized(), {}));
-  EXPECT_FALSE(connect.needConnect());
+  EXPECT_TRUE(TaskPostTuning_FlagsSetExactly(connect.requested(), {NCCL_ALGO_PAT}));
+  EXPECT_TRUE(TaskPostTuning_FlagsSetExactly(connect.initialized(), {NCCL_ALGO_PAT}));
+  EXPECT_TRUE(connect.needConnect());
 }
 
 // Restoring the enqueue.cc:759-760 disjunct at task_posttuning.cc:688 turns this red/green.
@@ -5535,6 +5535,60 @@ TEST_F(TaskPostTuningMicrotest, TaskPostTuning_P2pAndRmaEntriesRejected_StopsAtT
   EXPECT_EQ(ncclInvalidArgument, pipeline.Run());
 
   EXPECT_FALSE(ncclIntruQueueEmpty(&pipeline.ctq()->rmaTaskQueue));
+}
+
+// (requested[algo], initialized[algo], needConnect, requested count, initialized count) after one record call.
+std::tuple<bool, bool, bool, int, int> Regression464bd4d00c_Recorded(TaskPostTuning_AlgoConnect& connect, int algo) {
+  const bool* requested = connect.requested();
+  const bool* initialized = connect.initialized();
+  return std::make_tuple(requested[algo], initialized[algo], connect.needConnect(),
+                         static_cast<int>(std::count(requested, requested + NCCL_NUM_ALGORITHMS, true)),
+                         static_cast<int>(std::count(initialized, initialized + NCCL_NUM_ALGORITHMS, true)));
+}
+
+TEST_F(TaskPostTuningMicrotest, Regression464bd4d00c_PatLazyNoRuntimeConnNeedsConnect) {
+  TaskPostTuning_AlgoConnect connect;
+  connect.comm()->runtimeConn = false;
+  ASSERT_TRUE(TaskPostTuning_FlagsSetExactly(connect.initialized(), {}));
+
+  ASSERT_EQ(ncclSuccess, connect.Run(NCCL_ALGO_PAT, kRegistrationNeedsConnect));
+
+  const auto patLazyRecorded = Regression464bd4d00c_Recorded(connect, NCCL_ALGO_PAT);
+  EXPECT_EQ(std::make_tuple(true, true, true, 1, 1), patLazyRecorded);
+}
+
+TEST_F(TaskPostTuningMicrotest, Regression464bd4d00c_PatRuntimeConnNeedsConnect) {
+  TaskPostTuning_AlgoConnect connect;
+  ASSERT_TRUE(connect.comm()->runtimeConn);
+  ASSERT_TRUE(TaskPostTuning_FlagsSetExactly(connect.initialized(), {}));
+
+  ASSERT_EQ(ncclSuccess, connect.Run(NCCL_ALGO_PAT, kRegistrationNeedsConnect));
+
+  const auto patRuntimeRecorded = Regression464bd4d00c_Recorded(connect, NCCL_ALGO_PAT);
+  EXPECT_EQ(std::make_tuple(true, true, true, 1, 1), patRuntimeRecorded);
+}
+
+TEST_F(TaskPostTuningMicrotest, Regression464bd4d00c_PatAlreadyInitRecordsNothing) {
+  TaskPostTuning_AlgoConnect connect;
+  connect.comm()->runtimeConn = false;
+  connect.comm()->initAlgoChannels[NCCL_ALGO_PAT] = true;
+  ASSERT_TRUE(TaskPostTuning_FlagsSetExactly(connect.initialized(), {NCCL_ALGO_PAT}));
+
+  ASSERT_EQ(ncclSuccess, connect.Run(NCCL_ALGO_PAT, kRegistrationNeedsConnect));
+
+  const auto patInitializedRecorded = Regression464bd4d00c_Recorded(connect, NCCL_ALGO_PAT);
+  EXPECT_EQ(std::make_tuple(false, true, false, 0, 1), patInitializedRecorded);
+}
+
+TEST_F(TaskPostTuningMicrotest, Regression464bd4d00c_RingNoRuntimeConnRecordsNothing) {
+  TaskPostTuning_AlgoConnect connect;
+  connect.comm()->runtimeConn = false;
+  ASSERT_TRUE(TaskPostTuning_FlagsSetExactly(connect.initialized(), {}));
+
+  ASSERT_EQ(ncclSuccess, connect.Run(NCCL_ALGO_RING, kRegistrationNeedsConnect));
+
+  const auto ringNoRuntimeRecorded = Regression464bd4d00c_Recorded(connect, NCCL_ALGO_RING);
+  EXPECT_EQ(std::make_tuple(false, false, false, 0, 0), ringNoRuntimeRecorded);
 }
 
 TEST_F(TaskPostTuningMicrotest, TaskPostTuning_RmaAndCopyEngineEntriesRejected_StopsAtTheRmaFamily) {
