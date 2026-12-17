@@ -569,6 +569,51 @@ TEST_F(XmlMicrotest, PrintNodeRecursive_LogsTheChainUpToTheRoot) {
   EXPECT_TRUE(Logged("<name=system>"));
 }
 
+using CpuParse = std::tuple<ncclResult_t, int, int, std::string, std::string>;
+
+// Parses a cpu element whose two attributes are split by `separator`. The sentinels make a parse that never
+// read its file fail the comparison instead of returning the previous case's nodes.
+CpuParse ParseCpuAttributes(ncclXml* xml, const std::string& separator) {
+  xml->maxIndex = 7;
+  memset(xml->nodes + 1, 0, sizeof(ncclXmlNode));
+  g_logs.clear();
+  ncclResult_t result =
+    ParseXml("<system version=\"2\"><cpu numaid=\"1\"" + separator + "arch=\"x86_64\"/></system>", xml);
+  EXPECT_TRUE(Logged("Loading topology file"));
+  ncclXmlNode* cpu = xml->nodes + 1;
+  EXPECT_STREQ("cpu", cpu->name);
+  const char* numaid = nullptr;
+  const char* arch = nullptr;
+  EXPECT_EQ(ncclSuccess, xmlGetAttr(cpu, "numaid", &numaid));
+  EXPECT_EQ(ncclSuccess, xmlGetAttr(cpu, "arch", &arch));
+  return std::make_tuple(result, xml->maxIndex, cpu->nAttrs, std::string(numaid ? numaid : "<unset>"),
+                         std::string(arch ? arch : "<unset>"));
+}
+
+TEST_F(XmlMicrotest, Regressiond39d2e804e_TabSeparatedAttributes) {
+  const CpuParse oneSpace = ParseCpuAttributes(xml_.get(), " ");
+  const CpuParse twoSpaces = ParseCpuAttributes(xml_.get(), "  ");
+  ASSERT_EQ(ncclSuccess, std::get<0>(oneSpace));
+  ASSERT_EQ(std::string("x86_64"), std::get<4>(twoSpaces));
+
+  const CpuParse oneTab = ParseCpuAttributes(xml_.get(), "\t");
+  const CpuParse twoTabs = ParseCpuAttributes(xml_.get(), "\t\t");
+  const CpuParse spaceTab = ParseCpuAttributes(xml_.get(), " \t");
+  const CpuParse tabSpace = ParseCpuAttributes(xml_.get(), "\t ");
+
+  const auto spaceRuns = std::make_tuple(oneSpace, twoSpaces, twoSpaces, twoSpaces);
+  EXPECT_EQ(spaceRuns, std::make_tuple(oneTab, twoTabs, spaceTab, tabSpace));
+}
+
+TEST_F(XmlMicrotest, Regressiond39d2e804e_SpaceSeparatedAttributes) {
+  const CpuParse spaceSeparated = ParseCpuAttributes(xml_.get(), " ");
+  EXPECT_EQ(std::make_tuple(ncclSuccess, 2, 2, std::string("1"), std::string("x86_64")), spaceSeparated);
+
+  const CpuParse newlineSeparated = ParseCpuAttributes(xml_.get(), "\n");
+  EXPECT_EQ(ncclInternalError, std::get<0>(newlineSeparated));
+  EXPECT_TRUE(Logged("expected >, got '\n'"));
+}
+
 TEST_F(XmlMicrotest, CheckBDFFormat_NeedsTwelveHexCharsWithSeparators) {
   char good[] = "0000:aB:0f.7";
   char shortId[] = "0000:00:00";

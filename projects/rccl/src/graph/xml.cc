@@ -139,7 +139,7 @@ ncclResult_t xmlGetToken(FILE* file, char* name, char* value, char* last) {
       return ncclInternalError;
     }
     o++;
-  } while (c != ' ' && c != '>' && c != '/' && c != '\n' && c != '\r');
+  } while (c != ' ' && c != '\t' && c != '>' && c != '/' && c != '\n' && c != '\r');
   ptr[o - 1] = '\0';
   *last = c;
   return ncclSuccess;
@@ -208,7 +208,7 @@ ncclResult_t xmlGetNode(FILE* file, struct ncclXmlNode* node) {
 
   // Get Attributes
   int a = 0;
-  while (c == ' ') {
+  while (c == ' ' || c == '\t') {
     NCCLCHECK(xmlGetToken(file, node->attrs[a].key, node->attrs[a].value, &c));
     if (a == MAX_ATTR_COUNT) {
       INFO(NCCL_GRAPH, "XML Parse : Ignoring extra attributes (max %d)", MAX_ATTR_COUNT);
