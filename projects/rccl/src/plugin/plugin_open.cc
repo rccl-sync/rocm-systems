@@ -155,24 +155,27 @@ void* ncclOpenEnvPluginLib(const char* name) {
   return openPluginLib(ncclPluginTypeEnv, name);
 }
 
-void* ncclGetGinPluginLib(enum ncclPluginType type) {
-  if (libNames[ncclPluginTypeGin]) {
-    // increment the reference counter of the gin library
-    libNames[type] = strdup(libNames[ncclPluginTypeGin]);
-    ncclPluginLibPaths[type] = strdup(ncclPluginLibPaths[ncclPluginTypeGin]);
-    libHandles[type] = ncclOsDlopen(libNames[ncclPluginTypeGin]);
+static void* sharePluginLib(enum ncclPluginType type, enum ncclPluginType source) {
+  if (libNames[source]) {
+    // increment the reference counter of the shared library
+    char* name = strdup(libNames[source]);
+    char* path = strdup(ncclPluginLibPaths[source]);
+    void* handle = ncclOsDlopen(libNames[source]);
+    // the slot may already hold a shared library (GIN then NET); release that reference first
+    ncclClosePluginLib(libHandles[type], type);
+    libNames[type] = name;
+    ncclPluginLibPaths[type] = path;
+    libHandles[type] = handle;
   }
   return libHandles[type];
 }
 
+void* ncclGetGinPluginLib(enum ncclPluginType type) {
+  return sharePluginLib(type, ncclPluginTypeGin);
+}
+
 void* ncclGetNetPluginLib(enum ncclPluginType type) {
-  if (libNames[ncclPluginTypeNet]) {
-    // increment the reference counter of the net library
-    libNames[type] = strdup(libNames[ncclPluginTypeNet]);
-    ncclPluginLibPaths[type] = strdup(ncclPluginLibPaths[ncclPluginTypeNet]);
-    libHandles[type] = ncclOsDlopen(libNames[ncclPluginTypeNet]);
-  }
-  return libHandles[type];
+  return sharePluginLib(type, ncclPluginTypeNet);
 }
 
 ncclResult_t ncclClosePluginLib(void* handle, enum ncclPluginType type) {
