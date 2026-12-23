@@ -30,6 +30,8 @@ NCCL_API(ncclResult_t, ncclGinInboxA2ACreateRequirement, ncclTeam peers, int nBl
 ncclResult_t ncclGinInboxA2ACreateRequirement(ncclTeam peers, int nBlocks, int size_log2,
                                               ncclGinInboxA2AHandle* outHandle, ncclDevResourceRequirements* outReq) {
   int nPeers = peers.nRanks - 1;
+  // A one-rank team has no peers; idivRcp32(0) would divide by zero.
+  if (nPeers == 0) return ncclInvalidArgument;
   memset(outReq, 0, sizeof(*outReq));
   outHandle->size_log2 = size_log2;
   outHandle->nPeers_rcp32 = idivRcp32(nPeers);
